@@ -330,6 +330,46 @@
       }
     }
   },
+  "systemUpdate": {
+    "title": "系統更新",
+    "description": "檢查版本、查看發佈說明並執行線上更新",
+    "application": "應用套件更新",
+    "currentVersionLabel": "目前版本",
+    "latestVersionLabel": "最新版本",
+    "buildLabel": "建置",
+    "deploymentLabel": "部署",
+    "platformLabel": "平台",
+    "publishedAtLabel": "發佈日期",
+    "channelLabel": "通道",
+    "releasePage": "發佈頁",
+    "releaseNotes": "發佈說明",
+    "emptyReleaseNotes": "暫無發佈說明，可前往發佈頁查看完整變更紀錄。",
+    "channelStable": "Stable",
+    "releaseSource": "GitHub Releases",
+    "status": {
+      "available": "有可用更新",
+      "checking": "檢查中…",
+      "warning": "警告",
+      "notChecked": "未檢查"
+    },
+    "buildTypes": {
+      "release": "正式建置",
+      "dev": "開發建置",
+      "custom": "自訂建置"
+    },
+    "deploymentModes": {
+      "docker": "Docker",
+      "binary": "二進位"
+    },
+    "actions": {
+      "check": "檢查更新"
+    },
+    "feedback": {
+      "available": "發現可用更新 {{version}}",
+      "upToDate": "目前已是最新版本",
+      "checkFailed": "檢查更新失敗，請稍後重試"
+    }
+  },
   "common": {
     "frontendBuildVersion": "前端建置：{{version}}",
     "versionMismatch": "前端資源與服務版本不一致，建議重新建置前端後再編譯程式。",
@@ -392,6 +432,16 @@
     "notProbed": "未驗證"
   },
   "apiKeys": {
+    "quotaUsageRatio": "用量比例",
+    "editTabPermissions": "自助權限",
+    "unsavedChanges": "有未儲存修改",
+    "channelFilterAll": "全部渠道",
+    "policyCompactOff": "Prompt 關",
+    "policyCompactLocal": "僅本地",
+    "policyCompactBound": "NewAPI",
+    "policyCompactSigned": "簽名校驗",
+    "portalsActiveLabel": "已開啟入口",
+    "tabPortals": "鑑權與入口",
     "resetWeeklyQuota": "重置7天額度",
     "resetWeeklyQuotaTitle": "重置7天額度並免計對應費用？",
     "resetWeeklyQuotaDesc": "重置目前7天費用及Token用量，並將對應實際費用從30天計費用量中扣除，最多免計 {{amount}}。額度上限、累計額度、5小時及其他限制保持不變，歷史帳單保留。此操作無法復原。",
@@ -420,7 +470,8 @@
         "grok": "此 Key 只調度 Grok 帳號，並使用該渠道的模型目錄。",
         "antigravity": "此 Key 只調度 Google Antigravity 帳號，並使用 Gemini 模型目錄。",
         "claude": "此 Key 只調度 Claude 帳號，並使用 Claude 模型目錄。",
-        "kiro": "此 Key 只調度 Kiro 帳號，並使用 Kiro 模型目錄。"
+        "kiro": "此 Key 只調度 Kiro 帳號，並使用 Kiro 模型目錄。",
+        "opencode": "此 Key 只調度 OpenCode 帳號，並使用 OpenCode 模型目錄。"
       }
     }
   },
@@ -2091,6 +2142,19 @@
     "internalScheduledActivation": "定時啟用",
     "internalScheduledActivationTooltip": "伺服器依目前帳號儲存的計畫傳送的連線測試請求",
     "usageAnalysis": "用量分析",
+    "insightsDeckLabel": "觀測與多維診斷矩陣",
+    "insightsHealthTitle": "請求健康度趨勢",
+    "insightsHealthDesc": "依時間區間拆分成功、4xx 用戶端錯誤與 5xx 服務故障",
+    "insightsDiagnosticsTitle": "多維交叉診斷",
+    "insightsDiagnosticsDesc": "依模型、端點或金鑰橫向對比流量、異常與費用，點擊可快速篩選",
+    "diagnosticsNameCol": "維度項",
+    "insightsPerformanceTitle": "延遲與首字耗時趨勢",
+    "insightsPerformanceDesc": "對比平均總耗時與首字延遲（TTFT）變化",
+    "insightsPeakLatency": "峰值耗時",
+    "insightsCostTitle": "成本效率與快取收益",
+    "insightsCostDesc": "雙帳本費用對比與快取命中率走勢",
+    "insightsCostTabBilling": "雙帳本費用",
+    "insightsCostTabCache": "快取趨勢",
     "modelStatsDesc": "主要模型的請求、Token 與金額分布。",
     "modelStatsScope": "占比依金額排名前 10 的模型計算。",
     "modelSubtotal": "主要模型合計",
