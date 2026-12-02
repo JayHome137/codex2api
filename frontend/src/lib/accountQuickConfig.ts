@@ -57,6 +57,7 @@ export interface QuickConfigFormState {
   customHeadersText: string;
   tags: string[];
   groupIds: number[];
+  initialGroupIds: number[];
   sub2UpstreamRateProbeEnabled: boolean;
   sub2UpstreamRateProbeIntervalMinutes: number;
 }
@@ -144,6 +145,7 @@ export function formStateFromAccount(
     customHeadersText: formatCustomHeadersText(account.custom_headers),
     tags: account.tags ?? [],
     groupIds: account.group_ids ?? [],
+    initialGroupIds: account.group_ids ?? [],
     sub2UpstreamRateProbeEnabled: account.sub2_upstream_rate_probe_enabled ?? false,
     sub2UpstreamRateProbeIntervalMinutes: account.sub2_upstream_rate_probe_interval_minutes ?? 5,
   };
@@ -167,6 +169,17 @@ export function canSaveQuickConfig(options: {
     !options.saving &&
     isQuickConfigFormCurrent(options.form, options.accountId)
   );
+}
+
+export function accountGroupChanges(
+  initial: readonly number[],
+  current: number[],
+): Pick<UpdateAccountSchedulerRequest, "group_ids"> {
+  const before = new Set(initial);
+  const after = new Set(current);
+  return before.size === after.size && [...after].every((id) => before.has(id))
+    ? {}
+    : { group_ids: current };
 }
 
 export function buildQuickConfigSavePayload(
@@ -225,7 +238,7 @@ export function buildQuickConfigSavePayload(
       upstream_request_id_header: form.upstreamRequestIdHeader.trim(),
       codex_fingerprint_mode: form.fingerprintMode,
       tags: form.tags,
-      group_ids: form.groupIds,
+      ...accountGroupChanges(form.initialGroupIds, form.groupIds),
       sub2_upstream_rate_probe_enabled: form.sub2UpstreamRateProbeEnabled,
       sub2_upstream_rate_probe_interval_minutes: form.sub2UpstreamRateProbeIntervalMinutes,
     },
