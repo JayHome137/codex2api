@@ -160,13 +160,13 @@ func selectionOptionsForRequestWithProvider(c *gin.Context, model string, policy
 // selectionOptionsForCandidatePool 组装选号上下文，并由入口声明候选池是否已显式排除
 // Antigravity 账号（antigravityExcluded）。
 //
-// 排除时只保留 Policy、不带 Provider：这类入口（compact 执行器、native remote
+// 排除时保留模型和 Policy，不带 Provider：这类入口（compact 执行器、native remote
 // compaction）的候选只剩 Codex 官方与 relay 账号，而 Antigravity 渠道 Key 打到这些
 // 入口时 requestUpstreamChannel 仍是 antigravity，沿用请求渠道就会让 Store 侧对
 // Codex relay 候选套用 Antigravity 加权打分，并绕过 spread / HRW 一致哈希。
 func selectionOptionsForCandidatePool(c *gin.Context, model string, policy auth.DispatchPolicy, antigravityExcluded bool) auth.SelectionOptions {
 	if antigravityExcluded {
-		return auth.SelectionOptions{Policy: policy}
+		return auth.SelectionOptions{Model: strings.TrimSpace(model), Policy: policy}
 	}
 	return selectionOptionsForRequest(c, model, policy)
 }
@@ -974,12 +974,20 @@ func usageLogErrorMessageImpl(statusCode int, body []byte, trustedText bool) str
 		message = raw
 	}
 
-	parts := make([]string, 0, 3)
+	rpcStatus, rpcDetails := formatGoogleRPCErrorSummary(statusCode, body)
+	if errType == "" && rpcStatus != "" {
+		errType = rpcStatus
+	}
+
+	parts := make([]string, 0, 4)
 	if code != "" {
 		parts = append(parts, code)
 	}
 	if errType != "" && errType != code {
 		parts = append(parts, errType)
+	}
+	if rpcDetails != "" {
+		parts = append(parts, rpcDetails)
 	}
 	parts = append(parts, message)
 	return security.SafeTruncate(security.SanitizeLog(strings.Join(parts, " · ")), 600)
@@ -4805,6 +4813,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					AccountID: account.ID(), AttemptIndex: attempt + 1,
 				}))
 				decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
+				logAntigravityRateLimitDiagnostics("/v1/responses", attempt+1, account, logModel, attemptEffectiveModel, resp.StatusCode, errBody, resp, decision)
 				shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 				usageTiers := resolveUsageServiceTiers("", serviceTier)
 				h.logUsageForRequest(c, &database.UsageLogInput{
@@ -7759,6 +7768,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				AccountID: account.ID(), AttemptIndex: attempt + 1,
 			}))
 			decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
+			logAntigravityRateLimitDiagnostics("/v1/chat/completions", attempt+1, account, logModel, attemptEffectiveModel, resp.StatusCode, errBody, resp, decision)
 			shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 			usageTiers := resolveUsageServiceTiers("", serviceTier)
 			h.logUsageForRequest(c, &database.UsageLogInput{
@@ -9718,7 +9728,7 @@ func (h *Handler) ListModels(c *gin.Context) {
 	// historical global list only for direct/internal calls that bypass the
 	// middleware (including older embedders); a real key always gets an
 	// isolated, read-only account snapshot.
-	if row := apiKeyRowFromContext(c); row != nil {
+	if row := h.modelDiscoveryKey(c); row != nil {
 		api.SendList(c, "list", collapseAntigravityModelChoices(h.scopedModels(ctx, row)))
 		return
 	}

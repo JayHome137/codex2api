@@ -104,6 +104,7 @@ custom_release_exclude_paths=(
   go.mod
   go.sum
   .upstream-release
+  frontend/package.json
   frontend/package-lock.json
   "${custom_remove_paths[@]}"
 )
