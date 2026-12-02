@@ -124,8 +124,13 @@ jobs:
 
           git fetch --no-tags upstream "refs/tags/${upstream_tag}:refs/tags/upstream-${upstream_tag}"
           upstream_tag_sha=$(git rev-parse "refs/tags/upstream-${upstream_tag}^{commit}")
+          git fetch --no-tags origin "refs/heads/main:refs/remotes/origin/main"
+          main_release_tag=$(git show "refs/remotes/origin/main:.upstream-release" 2>/dev/null | sed -n '1p' | tr -d '[:space:]' || true)
 
-          if ! git diff --quiet "$upstream_tag_sha" "$SOURCE_SHA" -- frontend/package-lock.json; then
+          if [[ "$main_release_tag" == "$upstream_tag" ]] && \
+            git diff --quiet refs/remotes/origin/main "$SOURCE_SHA" -- frontend/package.json frontend/package-lock.json; then
+            echo "Frontend package manifests match the validated main baseline for ${upstream_tag}."
+          elif ! git diff --quiet "$upstream_tag_sha" "$SOURCE_SHA" -- frontend/package-lock.json; then
             UPSTREAM_TAG_SHA="$upstream_tag_sha" SOURCE_SHA="$SOURCE_SHA" node <<'NODE'
           const { execFileSync } = require('node:child_process');
 
