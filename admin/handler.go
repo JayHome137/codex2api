@@ -72,8 +72,7 @@ type Handler struct {
 	refreshAccount            func(context.Context, int64) error
 	probeUsage                func(context.Context, *auth.Account) error
 
-	promptRequestRecording bool
-	promptTraceExporter    *promptTraceExporter
+	promptTraceExporter *promptTraceExporter
 
 	codexUsageRefreshRunning atomic.Bool
 
@@ -9157,6 +9156,7 @@ func sanitizeAPIKeyLimits(in database.APIKeyLimits) database.APIKeyLimits {
 		TokenLimitDaily:        maxInt64(in.TokenLimitDaily, 0),
 		DisableImageGeneration: in.DisableImageGeneration,
 		ImageGenerationPolicy:  sanitizeImageGenerationPolicy(in),
+		ChatCompletionsPolicy:  in.ResolveChatCompletionsPolicy(),
 		AutoCompactOnOverflow:  in.AutoCompactOnOverflow,
 		AllowLive:              in.AllowLive,
 		ExternalScheduler:      in.ExternalScheduler,
@@ -9439,6 +9439,7 @@ type settingsResponse struct {
 	GlobalRPM                           int    `json:"global_rpm"`
 	TestModel                           string `json:"test_model"`
 	CodexImagesMainModel                string `json:"codex_images_main_model"`
+	CodexImagesNativeEnabled            bool   `json:"codex_images_native_enabled"`
 	CodexImagesDefaultMainModel         string `json:"codex_images_default_main_model"`
 	TestContent                         string `json:"test_content"`
 	TestConcurrency                     int    `json:"test_concurrency"`
@@ -9488,6 +9489,7 @@ type settingsResponse struct {
 	CodexOverloadPauseMinutes           int    `json:"codex_overload_pause_minutes"`
 	CodexOverloadWindowMinutes          int    `json:"codex_overload_window_minutes"`
 	OverflowAutoCompactEnabled          bool   `json:"overflow_auto_compact_enabled"`
+	DisableChatCompletions              bool   `json:"disable_chat_completions"`
 	CompactViaResponsesEnabled          bool   `json:"compact_via_responses_enabled"`
 	CodexPreflightSSEPassthroughEnabled bool   `json:"codex_preflight_sse_passthrough_enabled"`
 	FirstTokenExcludesWsAcquire         bool   `json:"first_token_excludes_ws_acquire"`
@@ -9562,6 +9564,8 @@ type settingsResponse struct {
 	PromptFilterStrictThreshold        int                              `json:"prompt_filter_strict_threshold"`
 	PromptFilterStrictTerminalEnabled  bool                             `json:"prompt_filter_strict_terminal_enabled"`
 	PromptFilterAdvancedConfig         string                           `json:"prompt_filter_advanced_config"`
+	PromptFilterRecordScope            string                           `json:"prompt_filter_record_scope"`
+	PromptRequestRecordingEnabled      bool                             `json:"prompt_request_recording_enabled"`
 	PromptFilterLogMatches             bool                             `json:"prompt_filter_log_matches"`
 	PromptFilterMaxTextLength          int                              `json:"prompt_filter_max_text_length"`
 	PromptFilterSensitiveWords         string                           `json:"prompt_filter_sensitive_words"`
@@ -9648,6 +9652,7 @@ type updateSettingsReq struct {
 	GlobalRPM                           *int                             `json:"global_rpm"`
 	TestModel                           *string                          `json:"test_model"`
 	CodexImagesMainModel                *string                          `json:"codex_images_main_model"`
+	CodexImagesNativeEnabled            *bool                            `json:"codex_images_native_enabled"`
 	TestContent                         *string                          `json:"test_content"`
 	TestConcurrency                     *int                             `json:"test_concurrency"`
 	BackgroundRefreshIntervalMinutes    *int                             `json:"background_refresh_interval_minutes"`
@@ -9695,6 +9700,7 @@ type updateSettingsReq struct {
 	CodexOverloadPauseMinutes           *int                             `json:"codex_overload_pause_minutes"`
 	CodexOverloadWindowMinutes          *int                             `json:"codex_overload_window_minutes"`
 	OverflowAutoCompactEnabled          *bool                            `json:"overflow_auto_compact_enabled"`
+	DisableChatCompletions              *bool                            `json:"disable_chat_completions"`
 	CompactViaResponsesEnabled          *bool                            `json:"compact_via_responses_enabled"`
 	CodexPreflightSSEPassthroughEnabled *bool                            `json:"codex_preflight_sse_passthrough_enabled"`
 	FirstTokenExcludesWsAcquire         *bool                            `json:"first_token_excludes_ws_acquire"`
@@ -10496,6 +10502,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		GlobalRPM:                           h.rateLimiter.GetRPM(),
 		TestModel:                           h.store.GetTestModel(),
 		CodexImagesMainModel:                runtimeCfg.CodexImagesMainModel,
+		CodexImagesNativeEnabled:            runtimeCfg.CodexImagesNativeEnabled,
 		CodexImagesDefaultMainModel:         proxy.ImagesDefaultMainModel(),
 		TestContent:                         h.store.GetTestContent(),
 		TestConcurrency:                     h.store.GetTestConcurrency(),
@@ -10558,6 +10565,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		CodexOverloadPauseMinutes:           runtimeCfg.CodexOverloadPauseMinutes,
 		CodexOverloadWindowMinutes:          runtimeCfg.CodexOverloadWindowMinutes,
 		OverflowAutoCompactEnabled:          h.store.OverflowAutoCompactEnabled(),
+		DisableChatCompletions:              h.store.DisableChatCompletions(),
 		CompactViaResponsesEnabled:          h.store.CompactViaResponsesEnabled(),
 		CodexPreflightSSEPassthroughEnabled: h.store.CodexPreflightSSEPassthroughEnabled(),
 		FirstTokenExcludesWsAcquire:         h.store.FirstTokenExcludesWsAcquire(),
@@ -10623,6 +10631,8 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		PromptFilterStrictThreshold:         promptFilterCfg.StrictThreshold,
 		PromptFilterStrictTerminalEnabled:   promptFilterCfg.StrictTerminalEnabled,
 		PromptFilterAdvancedConfig:          promptFilterAdvancedRaw,
+		PromptFilterRecordScope:             promptFilterCfg.RecordScope(),
+		PromptRequestRecordingEnabled:       promptFilterCfg.RecordsRequests(),
 		PromptFilterLogMatches:              promptFilterCfg.LogMatches,
 		PromptFilterMaxTextLength:           promptFilterCfg.MaxTextLength,
 		PromptFilterSensitiveWords:          promptFilterCfg.SensitiveWords,
@@ -11054,6 +11064,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	persistedAutoResetCreditsBeforeExpiryMin := 60
 	persistedAutoActivate5hWindowEnabled := false
 	codexImagesMainModel := ""
+	codexImagesNativeEnabled := false
 	persistedUTLSShutdownTimeoutMinutes := database.NormalizeUTLSShutdownTimeoutMinutes(0)
 	modelsListReadMaxBytes := database.DefaultModelsListReadMaxBytes
 	sessionSlotBufferEnabled := h.store.SessionSlotBufferEnabled()
@@ -11080,6 +11091,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		persistedAutoResetCreditsBeforeExpiryMin = existingSettings.AutoResetCreditsBeforeExpiryMin
 		persistedAutoActivate5hWindowEnabled = existingSettings.AutoActivate5hWindowEnabled
 		codexImagesMainModel = existingSettings.CodexImagesMainModel
+		codexImagesNativeEnabled = existingSettings.CodexImagesNativeEnabled
 		persistedUTLSShutdownTimeoutMinutes = database.NormalizeUTLSShutdownTimeoutMinutes(existingSettings.UTLSShutdownTimeoutMinutes)
 		modelsListReadMaxBytes = database.NormalizeModelsListReadMaxBytes(existingSettings.ModelsListReadMaxBytes)
 		sessionSlotBufferEnabled = existingSettings.SessionSlotBufferEnabled
@@ -11100,6 +11112,9 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 	if req.CodexImagesMainModel != nil {
 		codexImagesMainModel = *req.CodexImagesMainModel
+	}
+	if req.CodexImagesNativeEnabled != nil {
+		codexImagesNativeEnabled = *req.CodexImagesNativeEnabled
 	}
 	if req.SessionSlotBufferSeconds != nil {
 		sessionSlotBufferSeconds = database.NormalizeSessionSlotBufferSeconds(*req.SessionSlotBufferSeconds)
@@ -11524,6 +11539,12 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		h.store.SetOverflowAutoCompactEnabled(*req.OverflowAutoCompactEnabled)
 		runtimeCfg.OverflowAutoCompact = *req.OverflowAutoCompactEnabled
 		log.Printf("设置已更新: overflow_auto_compact_enabled = %t", *req.OverflowAutoCompactEnabled)
+	}
+
+	if req.DisableChatCompletions != nil {
+		h.store.SetDisableChatCompletions(*req.DisableChatCompletions)
+		runtimeCfg.DisableChatCompletions = *req.DisableChatCompletions
+		log.Printf("设置已更新: disable_chat_completions = %t", *req.DisableChatCompletions)
 	}
 
 	if req.CompactViaResponsesEnabled != nil {
@@ -12188,6 +12209,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		GlobalRPM:                           globalRPMToApply,
 		TestModel:                           h.store.GetTestModel(),
 		CodexImagesMainModel:                codexImagesMainModel,
+		CodexImagesNativeEnabled:            codexImagesNativeEnabled,
 		TestContent:                         h.store.GetTestContent(),
 		TestConcurrency:                     h.store.GetTestConcurrency(),
 		BackgroundQuietHours:                quietHours,
@@ -12236,6 +12258,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		CodexOverloadPauseMinutes:           runtimeCfg.CodexOverloadPauseMinutes,
 		CodexOverloadWindowMinutes:          runtimeCfg.CodexOverloadWindowMinutes,
 		OverflowAutoCompactEnabled:          h.store.OverflowAutoCompactEnabled(),
+		DisableChatCompletions:              h.store.DisableChatCompletions(),
 		CompactViaResponsesEnabled:          h.store.CompactViaResponsesEnabled(),
 		CodexPreflightSSEPassthroughEnabled: h.store.CodexPreflightSSEPassthroughEnabled(),
 		FirstTokenExcludesWsAcquire:         h.store.FirstTokenExcludesWsAcquire(),
@@ -12343,8 +12366,8 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			writeError(c, http.StatusInternalServerError, "保存防护设置失败，设置未生效："+err.Error())
 			return
 		}
-		if req.CodexImagesMainModel != nil {
-			writeError(c, http.StatusInternalServerError, "保存生图设置失败，文本驱动模型未生效")
+		if req.CodexImagesMainModel != nil || req.CodexImagesNativeEnabled != nil {
+			writeError(c, http.StatusInternalServerError, "保存生图设置失败，设置未生效")
 			return
 		}
 		if req.SessionSlotBufferEnabled != nil || req.SessionSlotBufferSeconds != nil {
@@ -12425,8 +12448,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			log.Printf("设置已更新: session_slot_buffer_seconds = %d", sessionSlotBufferSeconds)
 		}
 		runtimeCfg.CodexImagesMainModel = codexImagesMainModel
+		runtimeCfg.CodexImagesNativeEnabled = codexImagesNativeEnabled
 		proxy.UpdateRuntimeSettings(func(current proxy.RuntimeSettings) proxy.RuntimeSettings {
 			current.CodexImagesMainModel = codexImagesMainModel
+			current.CodexImagesNativeEnabled = codexImagesNativeEnabled
 			return current
 		})
 		if req.SessionSlotBufferEnabled != nil {
@@ -12572,6 +12597,8 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		adminSecretForDisplay = ""
 	}
 	modelCooldownSettings := h.store.GetModelCooldownSettings()
+	// An unrelated save can read another replica's persisted scope without applying it here.
+	activePromptFilter := h.store.GetPromptFilterConfigSnapshot()
 
 	c.JSON(http.StatusOK, settingsResponse{
 		antigravityOAuthSettingsView:        currentAntigravityOAuthSettingsView(),
@@ -12586,6 +12613,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		GlobalRPM:                           h.rateLimiter.GetRPM(),
 		TestModel:                           h.store.GetTestModel(),
 		CodexImagesMainModel:                runtimeCfg.CodexImagesMainModel,
+		CodexImagesNativeEnabled:            runtimeCfg.CodexImagesNativeEnabled,
 		CodexImagesDefaultMainModel:         proxy.ImagesDefaultMainModel(),
 		TestContent:                         h.store.GetTestContent(),
 		TestConcurrency:                     h.store.GetTestConcurrency(),
@@ -12648,6 +12676,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		CodexOverloadPauseMinutes:           runtimeCfg.CodexOverloadPauseMinutes,
 		CodexOverloadWindowMinutes:          runtimeCfg.CodexOverloadWindowMinutes,
 		OverflowAutoCompactEnabled:          h.store.OverflowAutoCompactEnabled(),
+		DisableChatCompletions:              h.store.DisableChatCompletions(),
 		CompactViaResponsesEnabled:          h.store.CompactViaResponsesEnabled(),
 		CodexPreflightSSEPassthroughEnabled: h.store.CodexPreflightSSEPassthroughEnabled(),
 		FirstTokenExcludesWsAcquire:         h.store.FirstTokenExcludesWsAcquire(),
@@ -12708,12 +12737,14 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		ResinURL:                            resinURL,
 		ResinPlatformName:                   resinPlatformName,
 		CodexEgress:                         proxy.CurrentCodexEgressSummary(),
-		PromptFilterEnabled:                 promptFilterCfg.Enabled,
+		PromptFilterEnabled:                 activePromptFilter.Enabled,
 		PromptFilterMode:                    promptFilterCfg.Mode,
 		PromptFilterThreshold:               promptFilterCfg.Threshold,
 		PromptFilterStrictThreshold:         promptFilterCfg.StrictThreshold,
 		PromptFilterStrictTerminalEnabled:   promptFilterCfg.StrictTerminalEnabled,
 		PromptFilterAdvancedConfig:          promptFilterAdvancedRaw,
+		PromptFilterRecordScope:             activePromptFilter.RecordScope(),
+		PromptRequestRecordingEnabled:       activePromptFilter.RecordsRequests(),
 		PromptFilterLogMatches:              promptFilterCfg.LogMatches,
 		PromptFilterMaxTextLength:           promptFilterCfg.MaxTextLength,
 		PromptFilterSensitiveWords:          promptFilterCfg.SensitiveWords,

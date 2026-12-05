@@ -2439,7 +2439,7 @@ function SettingsSectionIndex({
       <span aria-hidden="true" className="hidden h-3.5 w-px shrink-0 bg-border/70 sm:block" />
       <div
         className={cn(
-          'flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-0.5',
+          'flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-1 py-1 -mx-1 -my-1',
           '[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
         )}
       >
@@ -2467,7 +2467,7 @@ function SettingsSectionIndex({
                 />
               ) : null}
               <span
-                className={cn('relative z-10 shrink-0 transition-colors', active ? 'text-primary' : 'opacity-70')}
+                className={cn('relative z-10 inline-flex shrink-0 items-center transition-colors', active ? 'text-primary' : 'opacity-70')}
                 aria-hidden="true"
               >
                 {item.icon}
@@ -2868,6 +2868,7 @@ export default function Settings() {
       codex_plan_model_allowlists: cacheNormalized.codex_plan_model_allowlists ?? {},
       codex_model_auto_sync_mode: cacheNormalized.codex_model_auto_sync_mode ?? 'off',
       codex_images_main_model: cacheNormalized.codex_images_main_model ?? '',
+      codex_images_native_enabled: cacheNormalized.codex_images_native_enabled ?? false,
       codex_telemetry_enabled: cacheNormalized.codex_telemetry_enabled ?? false,
       codex_telemetry_timing_debug: cacheNormalized.codex_telemetry_timing_debug ?? false,
       billing_tier_policy: normalizeBillingTierPolicyValue(cacheNormalized.billing_tier_policy),
@@ -2950,6 +2951,7 @@ export default function Settings() {
     codex_overload_window_minutes: 5,
     codex_continue_thinking_enabled: false,
     overflow_auto_compact_enabled: false,
+    disable_chat_completions: false,
     compact_via_responses_enabled: false,
     codex_preflight_sse_passthrough_enabled: false,
     codex_continue_max_rounds: 8,
@@ -3033,6 +3035,7 @@ export default function Settings() {
     client_compat_mode: 'preserve',
     codex_min_cli_version: '0.160.0',
     codex_images_main_model: '',
+    codex_images_native_enabled: false,
     codex_cli_version_sync_enabled: true,
     codex_cli_version_sync_interval_hours: 12,
     codex_user_agent_config: '{}',
@@ -3512,9 +3515,11 @@ export default function Settings() {
     setSavingSettings(true)
     try {
       const adminSecretChanged = settingsForm.admin_auth_source !== 'env' && settingsForm.admin_secret !== loadedAdminSecret
-	      const payload: Partial<SystemSettings> = omitOutputGuardFields(buildWritableSettingsPayload(normalized))
-      // 自定义 Prompt 规则由规则页单独保存，避免普通设置提交覆盖并发发布结果。
-      delete payload.prompt_filter_custom_patterns
+      const payload: Partial<SystemSettings> = omitOutputGuardFields(buildWritableSettingsPayload(normalized))
+      // Prompt inspection and its rules are edited on their own page, never by a full-form snapshot.
+      for (const key of Object.keys(payload)) {
+        if (key.startsWith('prompt_filter_') || key.startsWith('prompt_request_recording_')) Reflect.deleteProperty(payload, key)
+      }
       // Plan rules have their own Save button. A full-form save must not replay a stale rule map.
       delete payload.codex_plan_model_allowlists
       delete payload.codex_model_auto_sync_mode
@@ -4306,7 +4311,7 @@ export default function Settings() {
               role="tablist"
               aria-label={t('settings.navLabel')}
               className={cn(
-                'flex min-w-0 flex-1 items-center gap-1 overflow-x-auto',
+                'flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-1 py-1 -mx-1 -my-1',
                 '[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
               )}
             >
@@ -4346,7 +4351,7 @@ export default function Settings() {
                       ) : null}
                       <span
                         className={cn(
-                          'relative z-10 shrink-0 transition-transform duration-150 [&_svg]:size-4',
+                          'relative z-10 inline-flex shrink-0 items-center transition-transform duration-150 [&_svg]:size-4',
                           active ? 'scale-[1.03] opacity-100' : 'opacity-80 group-hover:opacity-100',
                         )}
                       >
@@ -5668,6 +5673,13 @@ export default function Settings() {
               <SettingsSection id="settings-codex-images" title={t('settings.nav.codexImages')} description={t('settings.nav.codexImagesDesc')} icon={<ImageIcon className="size-4" />}>
                 <SettingsCard title={t('settings.codexImagesDriver')} description={t('settings.codexImagesDriverDesc')} icon={<ImageIcon className="size-4" />}>
                   <div className="space-y-4">
+                    <SettingField label={t('settings.codexImagesNative')} description={t('settings.codexImagesNativeDesc')} layout="row">
+                      <Switch
+                        aria-label={t('settings.codexImagesNative')}
+                        checked={settingsForm.codex_images_native_enabled}
+                        onCheckedChange={(checked) => autoSaveBooleanField('codex_images_native_enabled', checked)}
+                      />
+                    </SettingField>
                     <div className={SETTINGS_FIELD_GRID}>
                       <SettingField label={t('settings.codexImagesMainModel')} description={t('settings.codexImagesMainModelDesc')}>
                         <Select
@@ -6980,6 +6992,14 @@ export default function Settings() {
                       />
                     </SettingField>
                   </div>
+                  <div className={SETTINGS_SWITCH_ROW}>
+                    <SettingField label={t('settings.disableChatCompletions')} description={t('settings.disableChatCompletionsDesc')} layout="switch" channels={ALL_UPSTREAM_CHANNELS}>
+                      <Switch
+                        checked={settingsForm.disable_chat_completions}
+                        onCheckedChange={(checked) => autoSaveBooleanField('disable_chat_completions', checked)}
+                      />
+                    </SettingField>
+                  </div>
                 </div>
               </SettingsCard>
 
@@ -7246,17 +7266,11 @@ export default function Settings() {
                     <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/20 bg-destructive/5 p-3.5 text-xs">
                       <div className="flex items-center gap-2 font-medium text-foreground">
                         <ShieldAlert className="size-4 text-destructive" />
-                        <span>系统防护与审计 (Security Guard)</span>
+                        <span>{t('promptFilter.inspection.title')}</span>
                       </div>
-                      <div className="flex items-center gap-2">
-                        <Badge variant={settingsForm.prompt_filter_enabled ? 'default' : 'outline'} className="text-[11px] gap-1">
-                          <span className={`size-1.5 rounded-full ${settingsForm.prompt_filter_enabled ? 'bg-emerald-400' : 'bg-amber-400'}`} />
-                          Prompt 风控: {settingsForm.prompt_filter_enabled ? '已开启' : '未开启'}
-                        </Badge>
-                        <Badge variant="secondary" className="text-[11px] uppercase font-mono">
-                          模式: {settingsForm.prompt_filter_mode}
-                        </Badge>
-                      </div>
+                      <Button variant="outline" size="sm" asChild>
+                        <Link to="/prompt-filter/overview?advanced=1">{t('promptFilter.manageProtection')}</Link>
+                      </Button>
                     </div>
 
                     <div className={SETTINGS_FIELD_GRID}>
@@ -7280,19 +7294,8 @@ export default function Settings() {
                           })}
                         />
                       </SettingField>
-                      <SettingField label={t('settings.promptFilterMode')} description={t('settings.promptFilterModeDesc')}>
-                        <Select
-                          value={settingsForm.prompt_filter_mode}
-                          onValueChange={(value) => autoSaveStringField('prompt_filter_mode', value)}
-                          options={[
-                            { label: t('promptFilter.modeMonitor'), value: 'monitor' },
-                            { label: t('promptFilter.modeWarn'), value: 'warn' },
-                            { label: t('promptFilter.modeBlock'), value: 'block' },
-                          ]}
-                        />
-                      </SettingField>
                     </div>
-                    <div className={SETTINGS_SWITCH_GRID}>
+                    <div className={SETTINGS_SWITCH_ROW}>
                       <SettingField
                         label={t('settings.allowRemoteMigration')}
                         description={t('settings.allowRemoteMigrationDesc')}
@@ -7307,12 +7310,6 @@ export default function Settings() {
                           checked={settingsForm.allow_remote_migration}
                           disabled={!canConfigureRemoteMigration}
                           onCheckedChange={(checked) => autoSaveBooleanField('allow_remote_migration', checked)}
-                        />
-                      </SettingField>
-                      <SettingField label={t('settings.promptFilterEnabled')} description={t('settings.promptFilterEnabledDesc')} layout="switch">
-                        <Switch
-                          checked={settingsForm.prompt_filter_enabled}
-                          onCheckedChange={(checked) => autoSaveBooleanField('prompt_filter_enabled', checked)}
                         />
                       </SettingField>
                     </div>
