@@ -32,8 +32,10 @@ custom_preserve_paths=(
   .github/scripts/patch-source-map-js-lock.mjs
   .github/scripts/verify-custom-contract.sh
   .github/workflows/cleanup-sync-branch.yml
+  .github/workflows/docker-image.yml
   .github/workflows/pr-check.yml
   .github/workflows/release.yml
+  .github/workflows/render-deploy.yml
   .github/workflows/security-scan.yml
   .github/workflows/upstream-custom-sync.yml
   .github/workflows/upstream-release.yml
@@ -121,8 +123,10 @@ custom_baseline_paths=(
   .github/scripts/patch-source-map-js-lock.mjs
   .github/scripts/verify-custom-contract.sh
   .github/workflows/cleanup-sync-branch.yml
+  .github/workflows/docker-image.yml
   .github/workflows/pr-check.yml
   .github/workflows/release.yml
+  .github/workflows/render-deploy.yml
   .github/workflows/security-scan.yml
   .github/workflows/upstream-custom-sync.yml
   .github/workflows/upstream-release.yml
