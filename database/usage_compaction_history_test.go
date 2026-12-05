@@ -155,9 +155,11 @@ func TestUsageLogCompactionStatesRoundTripAndFilter(t *testing.T) {
 func TestUsageLogInsertColumnCountIncludesCompactionHistory(t *testing.T) {
 	// 50 legacy + 2 cache-write + 4 trace + 3 image-token + 3 user image-billing + 1 ultra +
 	// 2 manual inject/observe turn-state + 2 auto template audit turn-state fields +
-	// 2 upstream response model audit fields + 4 upstream cost and multiplier snapshot fields +
-	// 1 Daybreak program field + 1 video duration field + 1 request completion timestamp.
-	const want = 76
+	// 2 upstream response model audit fields (upstream_response_model / upstream_model_mismatch)
+	// + 4 upstream cost and multiplier snapshot fields
+	// + 1 Daybreak program field + 1 video seconds field + explicit created_at (issue #857)
+	// + 3 image model roles and the nested ImageGen request ID.
+	const want = 80
 	if usageLogInsertColumnCount != want {
 		t.Fatalf("usageLogInsertColumnCount = %d, want %d", usageLogInsertColumnCount, want)
 	}
