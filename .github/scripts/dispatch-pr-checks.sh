@@ -32,8 +32,10 @@ custom_preserve_paths=(
   .github/scripts/patch-source-map-js-lock.mjs
   .github/scripts/verify-custom-contract.sh
   .github/workflows/cleanup-sync-branch.yml
+  .github/workflows/docker-image.yml
   .github/workflows/pr-check.yml
   .github/workflows/release.yml
+  .github/workflows/render-deploy.yml
   .github/workflows/security-scan.yml
   .github/workflows/upstream-custom-sync.yml
   .github/workflows/upstream-release.yml
@@ -64,6 +66,7 @@ custom_preserve_paths=(
   docs/custom-maintenance.md
   docs/sub2api-upstream-billing-phase1.md
   frontend/src/api.ts
+  frontend/src/components/AccountQuickConfigForm.tsx
   frontend/src/components/AccountQuickConfigSheet.tsx
   frontend/src/components/ChannelMonitorConfigDialog.tsx
   frontend/src/components/Layout.tsx
@@ -71,6 +74,8 @@ custom_preserve_paths=(
   frontend/src/lib/accountQuickConfig.ts
   frontend/src/lib/usageTiming.ts
   frontend/src/locales/en.json
+  frontend/src/locales/ja.json
+  frontend/src/locales/zh-TW.json
   frontend/src/locales/zh.json
   frontend/src/pages/APIKeyUsagePortal.tsx
   frontend/src/pages/Accounts.tsx
@@ -121,8 +126,10 @@ custom_baseline_paths=(
   .github/scripts/patch-source-map-js-lock.mjs
   .github/scripts/verify-custom-contract.sh
   .github/workflows/cleanup-sync-branch.yml
+  .github/workflows/docker-image.yml
   .github/workflows/pr-check.yml
   .github/workflows/release.yml
+  .github/workflows/render-deploy.yml
   .github/workflows/security-scan.yml
   .github/workflows/upstream-custom-sync.yml
   .github/workflows/upstream-release.yml

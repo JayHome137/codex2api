@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import type { TFunction } from 'i18next'
 import { getTimezone } from '../utils/time'
 import { useNavigate } from 'react-router-dom'
 import {
@@ -32,9 +34,11 @@ import { cn } from '@/lib/utils'
 const EMPTY_RESPONSE: ChannelMonitorListResponse = { items: [], generated_at: '' }
 
 export default function ChannelMonitor() {
+  const { t, i18n } = useTranslation()
   const navigate = useNavigate()
   const { showToast } = useToast()
   const [probing, setProbing] = useState<Set<number>>(new Set())
+  const locale = i18n.language || undefined
   const load = useCallback(() => api.getChannelMonitors(), [])
   const { data, loading, error, reload, reloadSilently } = useDataLoader<ChannelMonitorListResponse>({
     initialData: EMPTY_RESPONSE,
@@ -66,10 +70,10 @@ export default function ChannelMonitor() {
     setProbing((current) => new Set(current).add(accountID))
     try {
       await api.probeChannelMonitor(accountID)
-      showToast('渠道健康探测完成')
+      showToast(t('channelMonitor.probeCompleted'))
       await reloadSilently()
     } catch (cause) {
-      showToast(`立即探测失败: ${getErrorMessage(cause)}`, 'error')
+      showToast(t('channelMonitor.probeFailed', { error: getErrorMessage(cause) }), 'error')
     } finally {
       setProbing((current) => {
         const next = new Set(current)
@@ -86,25 +90,25 @@ export default function ChannelMonitor() {
       error={data.items.length === 0 ? error : null}
       onRetry={() => void reload()}
       isEmpty={!loading && !error && data.items.length === 0}
-      emptyTitle="暂无启用的渠道监控"
-      emptyDescription="前往账号管理，在 Responses API 渠道的“渠道监控配置”中开启。"
-      action={<Button onClick={() => navigate('/accounts')}><Settings2 className="size-4" />前往账号管理</Button>}
-      loadingTitle="正在加载渠道监控"
-      loadingDescription="读取健康历史与可用率"
-      errorTitle="渠道监控加载失败"
+      emptyTitle={t('channelMonitor.emptyTitle')}
+      emptyDescription={t('channelMonitor.emptyDescription')}
+      action={<Button onClick={() => navigate('/accounts')}><Settings2 className="size-4" />{t('channelMonitor.goToAccounts')}</Button>}
+      loadingTitle={t('channelMonitor.loadingTitle')}
+      loadingDescription={t('channelMonitor.loadingDescription')}
+      errorTitle={t('channelMonitor.errorTitle')}
     >
       <>
         <PageHeader
-          title="渠道监控"
-          description="Responses API 渠道的主动可用性、响应延迟与 7 天可用率。"
+          title={t('channelMonitor.title')}
+          description={t('channelMonitor.description')}
           actions={
             <div className="flex items-center gap-3 max-sm:w-full max-sm:flex-col max-sm:items-stretch">
               <span className="text-xs text-muted-foreground max-sm:text-center">
-                更新于 {formatTime(data.generated_at)}
+                {t('channelMonitor.updatedAt', { time: formatTime(data.generated_at, locale) })}
               </span>
               <Button variant="outline" onClick={() => void reload()} disabled={loading}>
                 <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} />
-                刷新
+                {t('channelMonitor.refresh')}
               </Button>
             </div>
           }
@@ -113,15 +117,15 @@ export default function ChannelMonitor() {
         {error && data.items.length > 0 ? (
           <div className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive" role="alert">
             <span className="truncate">{error}</span>
-            <Button variant="outline" size="sm" onClick={() => void reload()}>重试</Button>
+            <Button variant="outline" size="sm" onClick={() => void reload()}>{t('channelMonitor.retry')}</Button>
           </div>
         ) : null}
 
         <div className="mb-5 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-          <SummaryCard label="已监控" value={summary.total} icon={<RadioTower className="size-4" />} tone="neutral" />
-          <SummaryCard label="运行正常" value={summary.operational} icon={<CheckCircle2 className="size-4" />} tone="success" />
-          <SummaryCard label="响应较慢" value={summary.degraded} icon={<AlertTriangle className="size-4" />} tone="warning" />
-          <SummaryCard label="探测异常" value={summary.failed} icon={<XCircle className="size-4" />} tone="danger" />
+          <SummaryCard label={t('channelMonitor.summary.monitored')} value={summary.total} icon={<RadioTower className="size-4" />} tone="neutral" />
+          <SummaryCard label={t('channelMonitor.summary.operational')} value={summary.operational} icon={<CheckCircle2 className="size-4" />} tone="success" />
+          <SummaryCard label={t('channelMonitor.summary.degraded')} value={summary.degraded} icon={<AlertTriangle className="size-4" />} tone="warning" />
+          <SummaryCard label={t('channelMonitor.summary.failed')} value={summary.failed} icon={<XCircle className="size-4" />} tone="danger" />
         </div>
 
         <div className="grid gap-4 md:grid-cols-2 2xl:grid-cols-3">
@@ -129,7 +133,9 @@ export default function ChannelMonitor() {
             <MonitorCard
               key={item.account_id}
               item={item}
-                probing={probing.has(item.account_id)}
+              locale={locale}
+              t={t}
+              probing={probing.has(item.account_id)}
               onProbe={() => void probeNow(item.account_id)}
             />
           ))}
@@ -171,15 +177,19 @@ function SummaryCard({
 
 function MonitorCard({
   item,
+  locale,
+  t,
   probing,
   onProbe,
 }: {
   item: ChannelMonitorCard
+  locale?: string
+  t: TFunction
   probing: boolean
   onProbe: () => void
 }) {
   const host = formatHost(item.base_url)
-  const status = monitorStatusMeta(item.status)
+  const status = monitorStatusMeta(item.status, t)
   return (
     <Card className="group gap-0 overflow-hidden border-border/80 shadow-2xs transition-colors duration-200 hover:border-primary/30">
       <CardHeader className="gap-1.5 border-b border-border/60 bg-muted/15 p-4">
@@ -196,15 +206,17 @@ function MonitorCard({
       <CardContent className="space-y-4 p-4">
         <div className="flex items-center justify-between gap-3 text-xs">
           <span className="min-w-0 truncate font-mono text-foreground" title={item.model}>{item.model}</span>
-          <span className="shrink-0 text-muted-foreground">每 {item.interval_minutes} 分钟</span>
+          <span className="shrink-0 text-muted-foreground">
+            {t('channelMonitor.card.everyMinutes', { minutes: item.interval_minutes })}
+          </span>
         </div>
 
         <div className="grid grid-cols-2 divide-x divide-border rounded-lg border border-border/70 bg-muted/15 py-2.5">
-          <Metric label="总耗时" value={formatLatency(item.latency_ms)} icon={<Clock3 className="size-3" />} />
-          <Metric label="7 天可用" value={item.availability_7d == null ? '—' : `${item.availability_7d.toFixed(2)}%`} icon={<Gauge className="size-3" />} />
+          <Metric label={t('channelMonitor.card.latency')} value={formatLatency(item.latency_ms)} icon={<Clock3 className="size-3" />} />
+          <Metric label={t('channelMonitor.card.availability7d')} value={item.availability_7d == null ? '—' : `${item.availability_7d.toFixed(2)}%`} icon={<Gauge className="size-3" />} />
         </div>
 
-        <MonitorTimeline checks={item.recent_checks} checks7d={item.checks_7d} />
+        <MonitorTimeline checks={item.recent_checks} checks7d={item.checks_7d} locale={locale} t={t} />
 
         {item.message ? (
           <div className={cn(
@@ -217,12 +229,12 @@ function MonitorCard({
 
         <div className="flex items-center justify-between gap-3 border-t border-border/60 pt-3">
           <div className="min-w-0 text-[11px] text-muted-foreground">
-            <p className="truncate">上次：{formatDateTime(item.last_checked_at)}</p>
-            <p className="truncate">下次：{formatDateTime(item.next_check_at)}</p>
+            <p className="truncate">{t('channelMonitor.card.lastCheck', { time: formatDateTime(item.last_checked_at, locale) })}</p>
+            <p className="truncate">{t('channelMonitor.card.nextCheck', { time: formatDateTime(item.next_check_at, locale) })}</p>
           </div>
           <Button variant="outline" size="sm" onClick={onProbe} disabled={probing} className="shrink-0 cursor-pointer">
             {probing ? <Loader2 className="size-3.5 animate-spin" /> : <TimerReset className="size-3.5" />}
-            立即探测
+            {t('channelMonitor.probeNow')}
           </Button>
         </div>
       </CardContent>
@@ -235,9 +247,13 @@ const MONITOR_TIMELINE_LENGTH = 60
 function MonitorTimeline({
   checks,
   checks7d,
+  locale,
+  t,
 }: {
   checks: ChannelMonitorCard['recent_checks']
   checks7d: number
+  locale?: string
+  t: TFunction
 }) {
   const recent = checks.slice(-MONITOR_TIMELINE_LENGTH)
   const slots: Array<ChannelMonitorCard['recent_checks'][number] | null> = [
@@ -249,14 +265,16 @@ function MonitorTimeline({
     return counts
   }, { unknown: 0, operational: 0, degraded: 0, failed: 0 })
   const timelineLabel = recent.length === 0
-    ? '最近 60 个状态槽位，暂无探测记录'
-    : `最近 60 个状态槽位：正常 ${statusCounts.operational}，较慢 ${statusCounts.degraded}，异常 ${statusCounts.failed}，待探测 ${statusCounts.unknown}`
+    ? t('channelMonitor.timeline.emptyAria')
+    : t('channelMonitor.timeline.summaryAria', statusCounts)
 
   return (
     <div className="space-y-1.5 border-t border-border/60 pt-3">
       <div className="flex items-center justify-between text-[10px] font-medium uppercase text-muted-foreground">
-        <span>最近 60 个状态</span>
-        <span className="tabular-nums">{checks7d > 0 ? `7 天 ${checks7d} 次` : '暂无历史'}</span>
+        <span>{t('channelMonitor.timeline.title')}</span>
+        <span className="tabular-nums">
+          {checks7d > 0 ? t('channelMonitor.timeline.checks7d', { count: checks7d }) : t('channelMonitor.timeline.noHistory')}
+        </span>
       </div>
       <div
         className="flex h-5 w-full items-end gap-[2px]"
@@ -268,15 +286,15 @@ function MonitorTimeline({
             key={check ? `${check.checked_at}-${index}` : `empty-${index}`}
             className={cn('min-w-0 flex-1 rounded-[2px]', monitorTimelineBarClass(check?.status))}
             title={check
-              ? `${formatDateTime(check.checked_at)} · ${monitorStatusMeta(check.status).label} · ${formatLatency(check.latency_ms)}`
+              ? `${formatDateTime(check.checked_at, locale)} · ${monitorStatusMeta(check.status, t).label} · ${formatLatency(check.latency_ms)}`
               : undefined}
             aria-hidden="true"
           />
         ))}
       </div>
       <div className="flex justify-between text-[9px] uppercase text-muted-foreground/80" aria-hidden="true">
-        <span>过去</span>
-        <span>现在</span>
+        <span>{t('channelMonitor.timeline.past')}</span>
+        <span>{t('channelMonitor.timeline.now')}</span>
       </div>
     </div>
   )
@@ -291,12 +309,12 @@ function Metric({ label, value, icon }: { label: string; value: string; icon: Re
   )
 }
 
-function monitorStatusMeta(status: ChannelMonitorStatus) {
+function monitorStatusMeta(status: ChannelMonitorStatus, t: TFunction) {
   switch (status) {
-    case 'operational': return { label: '正常', dot: 'bg-emerald-500', ring: 'ring-emerald-500/10', badge: 'border-emerald-500/30 text-emerald-600 dark:text-emerald-400' }
-    case 'degraded': return { label: '较慢', dot: 'bg-amber-500', ring: 'ring-amber-500/10', badge: 'border-amber-500/30 text-amber-600 dark:text-amber-400' }
-    case 'failed': return { label: '异常', dot: 'bg-destructive', ring: 'ring-destructive/10', badge: 'border-destructive/30 text-destructive' }
-    default: return { label: '待探测', dot: 'bg-slate-400', ring: 'ring-slate-400/10', badge: 'text-muted-foreground' }
+    case 'operational': return { label: t('channelMonitor.status.operational'), dot: 'bg-emerald-500', ring: 'ring-emerald-500/10', badge: 'border-emerald-500/30 text-emerald-600 dark:text-emerald-400' }
+    case 'degraded': return { label: t('channelMonitor.status.degraded'), dot: 'bg-amber-500', ring: 'ring-amber-500/10', badge: 'border-amber-500/30 text-amber-600 dark:text-amber-400' }
+    case 'failed': return { label: t('channelMonitor.status.failed'), dot: 'bg-destructive', ring: 'ring-destructive/10', badge: 'border-destructive/30 text-destructive' }
+    default: return { label: t('channelMonitor.status.unknown'), dot: 'bg-slate-400', ring: 'ring-slate-400/10', badge: 'text-muted-foreground' }
   }
 }
 
@@ -324,16 +342,16 @@ function formatHost(value: string) {
   }
 }
 
-function formatDateTime(value?: string) {
+function formatDateTime(value?: string, locale?: string) {
   if (!value) return '—'
   const date = new Date(value)
   if (!Number.isFinite(date.getTime())) return '—'
-  return date.toLocaleString(undefined, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', timeZone: getTimezone() })
+  return date.toLocaleString(locale, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', timeZone: getTimezone() })
 }
 
-function formatTime(value?: string) {
+function formatTime(value?: string, locale?: string) {
   if (!value) return '—'
   const date = new Date(value)
   if (!Number.isFinite(date.getTime())) return '—'
-  return date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: getTimezone() })
+  return date.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: getTimezone() })
 }
