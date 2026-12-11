@@ -19,6 +19,7 @@ import { useIntelligenceBars } from "../hooks/useIntelligenceBars";
 import AccountIntelligenceBar, { AccountIntelligenceActions } from "../components/AccountIntelligenceBar";
 import type { IntelligenceBar } from "../lib/intelligenceCheck";
 import { accountGroupChanges } from "../lib/accountQuickConfig";
+import { responsesIdentitySettingsFromAccount } from "../lib/responsesIdentity";
 import { saveAccountScheduler, schedulerAPIKeyOptions } from "../lib/accountScheduler";
 import type { ChangeEvent, DragEvent, ReactNode } from "react";
 import { memo, useCallback, useEffect, useRef, useState, useMemo } from "react";
@@ -90,6 +91,7 @@ import type {
   AddOpenAIResponsesAccountRequest,
   CodexClientMetadataMode,
   CodexPassthroughMode,
+  ResponsesIdentityMode,
   ResponsesUpstreamTransport,
   CodexFingerprintMode,
   UpdateOpenAIResponsesAccountRequest,
@@ -1594,7 +1596,7 @@ const AccountTableRow = memo(function AccountTableRow({
                                     size="icon-sm"
                                     className="size-8 text-muted-foreground hover:text-primary"
                                     onClick={() => actions.openQuickConfig(account)}
-                                    title="账号指纹与快捷配置"
+                                    title={t("accounts.quickConfigTitle")}
                                   >
                                     <Fingerprint className="size-3.5 text-primary" />
                                   </Button>
@@ -2030,8 +2032,7 @@ export default function Accounts() {
       api_key: "",
       balance_query_url: "",
       models: [],
-      codex_client_metadata_mode: "auto",
-      codex_passthrough_mode: "off",
+      ...responsesIdentitySettingsFromAccount(),
       responses_upstream_transport: "http",
       proxy_url: "",
     });
@@ -2132,8 +2133,7 @@ export default function Accounts() {
       api_key: "",
       balance_query_url: "",
       models: [],
-      codex_client_metadata_mode: "auto",
-      codex_passthrough_mode: "off",
+      ...responsesIdentitySettingsFromAccount(),
       responses_upstream_transport: "http",
       proxy_url: "",
     });
@@ -2351,7 +2351,7 @@ export default function Accounts() {
     <div>
       <div className="flex items-center justify-between mb-2">
         <label className="block text-sm font-semibold text-muted-foreground">
-          上游自定义请求头 JSON
+          {t("accounts.customHeadersJson")}
         </label>
         <Button
           type="button"
@@ -2359,7 +2359,7 @@ export default function Accounts() {
           size="sm"
           onClick={() => onChange(CUSTOM_HEADERS_PLACEHOLDER)}
         >
-          插入模板
+          {t("accounts.insertTemplate")}
         </Button>
       </div>
       <textarea
@@ -2373,7 +2373,7 @@ export default function Accounts() {
         spellCheck={false}
       />
       <p className="mt-1.5 text-xs text-muted-foreground">
-        留空表示不设置；JSON 必须是对象，所有请求头值都必须是字符串。
+        {t("accounts.customHeadersHint")}
       </p>
     </div>
   );
@@ -2423,7 +2423,7 @@ export default function Accounts() {
     const switchToForm = () => {
       const parsed = parseModelMappingEntries(value);
       if (!parsed.ok) {
-        showToast("当前 JSON 无法转成填空模式，请先修正 JSON", "error");
+        showToast(t("accounts.mappingJsonNotConvertible"), "error");
         return;
       }
       onEntriesChange(parsed.entries);
@@ -2433,7 +2433,7 @@ export default function Accounts() {
     const switchToJSON = () => {
       const serialized = serializeModelMappingEntries(entries);
       if (!serialized.ok) {
-        showToast("模型映射行必须成对填写，源模型不能重复", "error");
+        showToast(t("accounts.mappingRowsInvalid"), "error");
         return;
       }
       onChange(serialized.value);
@@ -2472,7 +2472,7 @@ export default function Accounts() {
       <div>
       <div className="flex items-center justify-between mb-2">
         <label className="block text-sm font-semibold text-muted-foreground">
-          单渠道模型映射
+          {t("accounts.channelModelMapping")}
         </label>
         <div className="flex items-center gap-2">
           <div className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5">
@@ -2485,7 +2485,7 @@ export default function Accounts() {
                   : "text-muted-foreground hover:text-foreground"
               }`}
             >
-              填空
+              {t("accounts.mappingModeForm")}
             </button>
             <button
               type="button"
@@ -2505,7 +2505,7 @@ export default function Accounts() {
             size="sm"
             onClick={insertTemplate}
           >
-            插入模板
+            {t("accounts.insertTemplate")}
           </Button>
         </div>
       </div>
@@ -2517,14 +2517,14 @@ export default function Accounts() {
               className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]"
             >
               <Input
-                placeholder="客户端模型，如 client-model / legacy-*"
+                placeholder={t("accounts.mappingFromPlaceholder")}
                 value={entry.from}
                 onChange={(event: ChangeEvent<HTMLInputElement>) =>
                   updateEntry(index, "from", event.target.value)
                 }
               />
               <Input
-                placeholder="上游模型，如 gpt-4.1"
+                placeholder={t("accounts.mappingToPlaceholder")}
                 value={entry.to}
                 onChange={(event: ChangeEvent<HTMLInputElement>) =>
                   updateEntry(index, "to", event.target.value)
@@ -2539,7 +2539,7 @@ export default function Accounts() {
                 disabled={
                   entries.length === 1 && !entry.from.trim() && !entry.to.trim()
                 }
-                title="删除映射"
+                title={t("accounts.removeMapping")}
               >
                 <X className="size-4" />
               </Button>
@@ -2554,7 +2554,7 @@ export default function Accounts() {
             }
           >
             <Plus className="size-3.5" />
-            添加映射
+            {t("accounts.addMapping")}
           </Button>
         </div>
       ) : (
@@ -2570,7 +2570,7 @@ export default function Accounts() {
         />
       )}
       <p className="mt-1.5 text-xs text-muted-foreground">
-        留空表示使用原模型；左侧是客户端请求模型，右侧是该渠道上游模型，支持 * 通配。JSON 模式格式为 {"{"}"client-model":"upstream-model"{"}"}。
+        {t("accounts.channelModelMappingHint", { example: '{"client-model":"upstream-model"}' })}
       </p>
     </div>
     );
@@ -3608,7 +3608,7 @@ export default function Accounts() {
   const handleAdd = async (credential: "rt" | "st" = "rt") => {
     const parsedCustomHeaders = parseCustomHeadersText(addCustomHeadersText);
     if (!parsedCustomHeaders.ok) {
-      showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
+      showToast(t("accounts.quickConfig.invalidHeaders"), "error");
       return;
     }
     const payload: AddAccountRequest = {
@@ -3666,7 +3666,7 @@ export default function Accounts() {
     if (!atForm.access_token.trim()) return;
     const parsedCustomHeaders = parseCustomHeadersText(addCustomHeadersText);
     if (!parsedCustomHeaders.ok) {
-      showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
+      showToast(t("accounts.quickConfig.invalidHeaders"), "error");
       return;
     }
     setSubmitting(true);
@@ -3749,6 +3749,7 @@ export default function Accounts() {
         base_url: openAIForm.base_url,
         api_key: openAIForm.api_key,
         proxy_url: openAIForm.proxy_url,
+        responses_identity_mode: openAIForm.responses_identity_mode,
       });
       const models = result.models ?? [];
       setOpenAIForm((form) => ({
@@ -3874,7 +3875,7 @@ export default function Accounts() {
     if (!openAIForm.api_key.trim() || models.length === 0) return;
     const parsedCustomHeaders = parseCustomHeadersText(addCustomHeadersText);
     if (!parsedCustomHeaders.ok) {
-      showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
+      showToast(t("accounts.quickConfig.invalidHeaders"), "error");
       return;
     }
     const parsedModelMapping = resolveModelMappingValue(
@@ -3883,7 +3884,7 @@ export default function Accounts() {
       openAIModelMappingEntries,
     );
     if (!parsedModelMapping.ok) {
-      showToast("单渠道模型映射必须成对填写；JSON 模式必须是字符串对象，源模型不能重复", "error");
+      showToast(t("accounts.mappingInvalid"), "error");
       return;
     }
     setSubmitting(true);
@@ -3901,8 +3902,7 @@ export default function Accounts() {
         api_key: "",
         balance_query_url: "",
         models: [],
-        codex_client_metadata_mode: "auto",
-        codex_passthrough_mode: "off",
+        ...responsesIdentitySettingsFromAccount(),
         responses_upstream_transport: "http",
         proxy_url: "",
       });
@@ -3931,6 +3931,7 @@ export default function Accounts() {
         base_url: editOpenAIForm.base_url,
         api_key: editOpenAIForm.api_key ?? "",
         proxy_url: editOpenAIForm.proxy_url,
+        responses_identity_mode: editOpenAIForm.responses_identity_mode,
       });
       const models = result.models ?? [];
       setEditOpenAIForm((form) => ({
@@ -3961,7 +3962,7 @@ export default function Accounts() {
     }
     const parsedCustomHeaders = parseCustomHeadersText(editCustomHeadersText);
     if (!parsedCustomHeaders.ok) {
-      showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
+      showToast(t("accounts.quickConfig.invalidHeaders"), "error");
       return;
     }
     const parsedModelMapping = resolveModelMappingValue(
@@ -3970,7 +3971,7 @@ export default function Accounts() {
       editOpenAIModelMappingEntries,
     );
     if (!parsedModelMapping.ok) {
-      showToast("单渠道模型映射必须成对填写；JSON 模式必须是字符串对象，源模型不能重复", "error");
+      showToast(t("accounts.mappingInvalid"), "error");
       return;
     }
     setEditSubmitting(true);
@@ -4326,7 +4327,7 @@ export default function Accounts() {
   ) => {
     const parsedCustomHeaders = parseCustomHeadersText(options.customHeadersText ?? "");
     if (!parsedCustomHeaders.ok) {
-      showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
+      showToast(t("accounts.quickConfig.invalidHeaders"), "error");
       return false;
     }
 
@@ -5933,10 +5934,7 @@ export default function Accounts() {
       api_key: "",
       balance_query_url: account.balance_query_url ?? "",
       models: account.models ?? [],
-      codex_client_metadata_mode:
-        account.codex_client_metadata_mode ?? "auto",
-      codex_passthrough_mode:
-        account.codex_passthrough_mode ?? "off",
+      ...responsesIdentitySettingsFromAccount(account),
       responses_upstream_transport:
         account.responses_upstream_transport ?? "http",
       proxy_url: account.proxy_url ?? "",
@@ -6003,8 +6001,7 @@ export default function Accounts() {
       api_key: "",
       balance_query_url: "",
       models: [],
-      codex_client_metadata_mode: "auto",
-      codex_passthrough_mode: "off",
+      ...responsesIdentitySettingsFromAccount(),
       responses_upstream_transport: "http",
       proxy_url: "",
     });
@@ -6120,7 +6117,7 @@ export default function Accounts() {
     }
     const parsedCustomHeaders = parseCustomHeadersText(editCustomHeadersText);
     if (!parsedCustomHeaders.ok) {
-      showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
+      showToast(t("accounts.quickConfig.invalidHeaders"), "error");
       return;
     }
 
@@ -8556,9 +8553,42 @@ export default function Accounts() {
                 </div>
                 <div>
                   <label className="block mb-2 text-sm font-semibold text-muted-foreground">
+                    {t("accounts.responsesIdentityMode")}
+                  </label>
+                  <Select
+                    value={openAIForm.responses_identity_mode ?? "codex"}
+                    onValueChange={(value) =>
+                      setOpenAIForm((form) => ({
+                        ...form,
+                        responses_identity_mode: value as ResponsesIdentityMode,
+                      }))
+                    }
+                    options={[
+                      {
+                        value: "codex",
+                        label: t("accounts.responsesIdentityCodex"),
+                      },
+                      {
+                        value: "api",
+                        label: t("accounts.responsesIdentityAPI"),
+                      },
+                    ]}
+                  />
+                  <p className="mt-1.5 text-xs text-muted-foreground">
+                    {t("accounts.responsesIdentityHint")}
+                  </p>
+                  {openAIForm.responses_identity_mode === "api" && (
+                    <p className="mt-1.5 text-xs text-muted-foreground">
+                      {t("accounts.responsesIdentityAPIHint")}
+                    </p>
+                  )}
+                </div>
+                <div>
+                  <label className="block mb-2 text-sm font-semibold text-muted-foreground">
                     {t("accounts.codexClientMetadataMode")}
                   </label>
                   <Select
+                    disabled={openAIForm.responses_identity_mode === "api"}
                     value={
                       openAIForm.codex_client_metadata_mode ?? "auto"
                     }
@@ -8590,6 +8620,7 @@ export default function Accounts() {
                     {t("accounts.codexPassthroughMode")}
                   </label>
                   <Select
+                    disabled={openAIForm.responses_identity_mode === "api"}
                     value={openAIForm.codex_passthrough_mode ?? "off"}
                     onValueChange={(value) =>
                       setOpenAIForm((form) => ({
@@ -9631,7 +9662,7 @@ export default function Accounts() {
                     editSchedulerPriorityInvalid) ? (
                     <span className="inline-flex items-center gap-1.5 font-medium text-destructive">
                       <AlertTriangle className="size-3.5 shrink-0" />
-                      <span className="truncate">请修正红色提示的参数范围</span>
+                      <span className="truncate">{t("accounts.fixInvalidFields")}</span>
                     </span>
                   ) : null}
                 </div>
@@ -9735,7 +9766,7 @@ export default function Accounts() {
                         <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
                           <Settings2 className="size-3.5" />
                         </span>
-                        <span>OpenAI Responses API 参数</span>
+                        <span>{t("accounts.responsesApiParams")}</span>
                       </div>
                       <div className="grid gap-3.5 sm:grid-cols-2">
                         <div>
@@ -9810,14 +9841,47 @@ export default function Accounts() {
                         <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
                           <Sliders className="size-3.5" />
                         </span>
-                        <span>协议与传输策略</span>
+                        <span>{t("accounts.protocolTransport")}</span>
                       </div>
                       <div className="grid gap-3.5 sm:grid-cols-2">
+                        <div className="sm:col-span-2">
+                          <label className="mb-1.5 block text-xs font-semibold text-muted-foreground">
+                            {t("accounts.responsesIdentityMode")}
+                          </label>
+                          <Select
+                            value={editOpenAIForm.responses_identity_mode ?? "codex"}
+                            onValueChange={(value) =>
+                              setEditOpenAIForm((form) => ({
+                                ...form,
+                                responses_identity_mode: value as ResponsesIdentityMode,
+                              }))
+                            }
+                            options={[
+                              {
+                                value: "codex",
+                                label: t("accounts.responsesIdentityCodex"),
+                              },
+                              {
+                                value: "api",
+                                label: t("accounts.responsesIdentityAPI"),
+                              },
+                            ]}
+                          />
+                          <p className="mt-1 text-[11px] text-muted-foreground">
+                            {t("accounts.responsesIdentityHint")}
+                          </p>
+                          {editOpenAIForm.responses_identity_mode === "api" && (
+                            <p className="mt-1 text-[11px] text-muted-foreground">
+                              {t("accounts.responsesIdentityAPIHint")}
+                            </p>
+                          )}
+                        </div>
                         <div>
                           <label className="mb-1.5 block text-xs font-semibold text-muted-foreground">
                             {t("accounts.codexClientMetadataMode")}
                           </label>
                           <Select
+                            disabled={editOpenAIForm.responses_identity_mode === "api"}
                             value={
                               editOpenAIForm.codex_client_metadata_mode ?? "auto"
                             }
@@ -9877,6 +9941,7 @@ export default function Accounts() {
                             {t("accounts.codexPassthroughMode")}
                           </label>
                           <Select
+                            disabled={editOpenAIForm.responses_identity_mode === "api"}
                             value={editOpenAIForm.codex_passthrough_mode ?? "off"}
                             onValueChange={(value) =>
                               setEditOpenAIForm((form) => ({
@@ -10075,7 +10140,7 @@ export default function Accounts() {
                       {/* 左侧分类导航 + 固定实时预览（移动端折叠为横向胶囊） */}
                       <aside className="flex shrink-0 flex-col border-b border-border/70 bg-muted/20 md:w-[224px] md:border-r md:border-b-0">
                         <nav
-                          aria-label="配置分类"
+                          aria-label={t("accounts.configSections")}
                           className="flex gap-1 overflow-x-auto px-4 py-2.5 md:flex-col md:overflow-visible md:p-3"
                         >
                           {sectionItems.map((item) => {
@@ -10101,7 +10166,7 @@ export default function Accounts() {
                                 {item.invalid ? (
                                   <span
                                     className="size-2 shrink-0 rounded-full bg-destructive"
-                                    title="该分区存在参数错误"
+                                    title={t("accounts.sectionHasErrors")}
                                   />
                                 ) : null}
                               </button>
@@ -10174,7 +10239,7 @@ export default function Accounts() {
                                   </div>
                                   {scoreMode === "default" ? (
                                     <div className="flex items-center justify-between rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-xs">
-                                      <span className="text-muted-foreground">当前默认加权</span>
+                                      <span className="text-muted-foreground">{t("accounts.currentDefaultScoreBias")}</span>
                                       <span className="rounded-md bg-primary/10 px-2 py-0.5 font-mono font-semibold text-primary">
                                         {formatSignedNumber(
                                           getDefaultScoreBias(editingAccount.plan_type),
@@ -10241,7 +10306,7 @@ export default function Accounts() {
                                   </div>
                                   {concurrencyMode === "default" ? (
                                     <div className="flex items-center justify-between rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-xs">
-                                      <span className="text-muted-foreground">当前基础并发</span>
+                                      <span className="text-muted-foreground">{t("accounts.currentBaseConcurrency")}</span>
                                       <span className="rounded-md bg-primary/10 px-2 py-0.5 font-mono font-semibold text-primary">
                                         {getEffectiveBaseConcurrency(editingAccount)}
                                       </span>
@@ -13715,7 +13780,7 @@ function AccountRowActionsMenu({
       ? [
           {
             key: "channel-monitor",
-            label: "渠道监控",
+            label: t("nav.channelMonitor"),
             icon: <RadioTower className="size-3.5" />,
             onSelect: onChannelMonitor,
           },
@@ -14995,16 +15060,17 @@ function ChannelMonitorRateBadge({
 }: {
   billing?: ChannelMonitorBillingSnapshot;
 }) {
+  const { t } = useTranslation();
   const rate = resolveChannelMonitorRate(billing?.data, Date.now());
   if (rate == null) return null;
 
   const current = billing?.status === "ok";
   const lastSuccess = billing?.success_at
     ? formatRelativeTime(billing.success_at)
-    : "未知";
+    : t("accounts.unknown");
   const title = current
-    ? `上游当前计费倍率，上次探测 ${lastSuccess}`
-    : `上游最近一次成功计费倍率，成功于 ${lastSuccess}\n当前倍率探测状态：${billing?.status ?? "unknown"}`;
+    ? t("accounts.monitorRateCurrent", { time: lastSuccess })
+    : t("accounts.monitorRateLastSuccess", { time: lastSuccess, status: billing?.status ?? "unknown" });
 
   return (
     <span
@@ -15017,7 +15083,7 @@ function ChannelMonitorRateBadge({
       title={title}
     >
       <Gauge className="size-3 shrink-0" aria-hidden />
-      倍率 ×{formatChannelMonitorMultiplier(rate)}
+      {t("accounts.monitorRateLabel", { rate: formatChannelMonitorMultiplier(rate) })}
     </span>
   );
 }
