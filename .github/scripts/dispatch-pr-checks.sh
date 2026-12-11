@@ -66,6 +66,7 @@ custom_preserve_paths=(
   docs/custom-maintenance.md
   docs/sub2api-upstream-billing-phase1.md
   frontend/src/api.ts
+  frontend/src/components/AccountQuickConfigForm.tsx
   frontend/src/components/AccountQuickConfigSheet.tsx
   frontend/src/components/ChannelMonitorConfigDialog.tsx
   frontend/src/components/Layout.tsx
@@ -73,6 +74,8 @@ custom_preserve_paths=(
   frontend/src/lib/accountQuickConfig.ts
   frontend/src/lib/usageTiming.ts
   frontend/src/locales/en.json
+  frontend/src/locales/ja.json
+  frontend/src/locales/zh-TW.json
   frontend/src/locales/zh.json
   frontend/src/pages/APIKeyUsagePortal.tsx
   frontend/src/pages/Accounts.tsx
