@@ -880,6 +880,7 @@ type APIKeySelfUsageLog struct {
 	Stream                   bool      `json:"stream"`
 	Compact                  bool      `json:"compact"`
 	HasCompactionHistory     bool      `json:"has_compaction_history"`
+	CodexSubscription        bool      `json:"-"`
 	ViaWebsocket             bool      `json:"via_websocket"`
 	UpstreamErrorKind        string    `json:"upstream_error_kind"`
 	CreatedAt                time.Time `json:"created_at"`
@@ -900,8 +901,13 @@ func (l *APIKeySelfUsageLog) populateBillingBreakdown() {
 		l.TotalCost = l.UserBilled
 		return
 	}
-	breakdown := UsageLogCostBreakdown(&UsageLogInput{Model: billingModel, DaybreakProgram: l.DaybreakProgram, ServiceTier: l.ServiceTier, InputTokens: l.InputTokens, OutputTokens: l.OutputTokens, CachedTokens: l.CachedTokens, ImageInputTokens: l.ImageInputTokens, ImageOutputTokens: l.ImageOutputTokens, CachedImageInputTokens: l.CachedImageInputTokens, CreatedAt: l.CreatedAt})
-	l.InputCost = breakdown.InputCost
+	input := UsageLogInput{Model: billingModel, DaybreakProgram: l.DaybreakProgram, ServiceTier: l.ServiceTier, CodexSubscription: l.CodexSubscription, InputTokens: l.InputTokens, OutputTokens: l.OutputTokens, CachedTokens: l.CachedTokens, ImageInputTokens: l.ImageInputTokens, ImageOutputTokens: l.ImageOutputTokens, CachedImageInputTokens: l.CachedImageInputTokens, CreatedAt: l.CreatedAt}
+	// The self-service report groups GPT-6.3 cache creation with input.
+	if gpt63AstraPricingID.MatchString(normalizeBillingModelName(billingModel)) {
+		input.CacheWrite5mTokens, input.CacheWrite1hTokens = l.CacheWrite5mTokens, l.CacheWrite1hTokens
+	}
+	breakdown := UsageLogCostBreakdown(&input)
+	l.InputCost = breakdown.InputCost + breakdown.CacheWrite5mCost + breakdown.CacheWrite1hCost
 	l.OutputCost = breakdown.OutputCost
 	l.CacheReadCost = breakdown.CacheReadCost
 	l.TotalCost = breakdown.TotalCost
@@ -1432,6 +1438,7 @@ func (db *DB) listAPIKeySelfRecentLogs(ctx context.Context, apiKeyID int64, rang
 			COALESCE(stream, false),
 			COALESCE(compact, false),
 			COALESCE(has_compaction_history, false),
+			COALESCE(codex_subscription, false),
 			COALESCE(via_websocket, false),
 			COALESCE(upstream_error_kind, ''),
 			created_at
@@ -1473,6 +1480,7 @@ func (db *DB) listAPIKeySelfRecentLogs(ctx context.Context, apiKeyID int64, rang
 			&item.Stream,
 			&item.Compact,
 			&item.HasCompactionHistory,
+			&item.CodexSubscription,
 			&item.ViaWebsocket,
 			&item.UpstreamErrorKind,
 			&createdAtRaw,
