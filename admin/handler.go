@@ -1296,6 +1296,9 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/modeltrace/bank", h.GetModelTraceBank)
 	api.POST("/modeltrace/bank/update", h.UpdateModelTraceBank)
 	api.DELETE("/modeltrace/bank", h.ResetModelTraceBank)
+	api.GET("/ip-geo", h.GetIPGeoDatabase)
+	api.POST("/ip-geo/update", h.UpdateIPGeoDatabase)
+	api.DELETE("/ip-geo", h.DeleteIPGeoDatabase)
 	api.GET("/accounts/:id/quality-test/options", h.QualityTestOptions)
 	api.POST("/accounts/:id/quality-test", h.CreateQualityTestJob)
 	h.registerIntelligenceCheckRoutes(api)
@@ -1860,6 +1863,7 @@ type accountResponse struct {
 	Models                        []string                    `json:"models,omitempty"`
 	ModelsSource                  string                      `json:"models_source,omitempty"`
 	ModelMapping                  string                      `json:"model_mapping,omitempty"`
+	IgnoreDefaultTier             bool                        `json:"ignore_default_tier_downgrade,omitempty"`
 	ResponsesIdentityMode         string                      `json:"responses_identity_mode,omitempty"`
 	CodexClientMetadataMode       string                      `json:"codex_client_metadata_mode,omitempty"`
 	CodexPassthroughMode          string                      `json:"codex_passthrough_mode,omitempty"`
@@ -4348,6 +4352,7 @@ type addOpenAIResponsesAccountReq struct {
 	BalanceQueryURL            string            `json:"balance_query_url"`
 	Models                     []string          `json:"models"`
 	ModelMapping               string            `json:"model_mapping"`
+	IgnoreDefaultTier          *bool             `json:"ignore_default_tier_downgrade"`
 	ResponsesIdentityMode      *string           `json:"responses_identity_mode"`
 	CodexClientMetadataMode    *string           `json:"codex_client_metadata_mode"`
 	CodexPassthroughMode       *string           `json:"codex_passthrough_mode"`
@@ -4417,6 +4422,7 @@ func (h *Handler) AddOpenAIResponsesAccount(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err.Error())
 		return
 	}
+	ignoreDefaultTier := req.IgnoreDefaultTier != nil && *req.IgnoreDefaultTier && auth.CustomResponsesRelay(baseURL)
 	responsesIdentityMode := auth.ResponsesIdentityModeCodex
 	if req.ResponsesIdentityMode != nil {
 		if !auth.IsValidResponsesIdentityMode(*req.ResponsesIdentityMode) {
@@ -4481,6 +4487,7 @@ func (h *Handler) AddOpenAIResponsesAccount(c *gin.Context) {
 		"models":                                 models,
 		"model_mapping":                          modelMapping,
 		auth.ResponsesIdentityModeCredentialKey:  responsesIdentityMode,
+		auth.IgnoreDefaultTierKey:                ignoreDefaultTier,
 		"codex_client_metadata_mode":             codexClientMetadataMode,
 		"codex_passthrough_mode":                 codexPassthroughMode,
 		"responses_upstream_transport":           responsesUpstreamTransport,
@@ -4507,6 +4514,7 @@ func (h *Handler) AddOpenAIResponsesAccount(c *gin.Context) {
 		Models:                     models,
 		ModelMapping:               modelMapping,
 		ResponsesIdentityMode:      responsesIdentityMode,
+		IgnoreDefaultTier:          ignoreDefaultTier,
 		CodexClientMetadataMode:    codexClientMetadataMode,
 		CodexPassthroughMode:       codexPassthroughMode,
 		ResponsesUpstreamTransport: responsesUpstreamTransport,
@@ -4740,6 +4748,12 @@ func (h *Handler) UpdateOpenAIResponsesAccount(c *gin.Context) {
 		"plan_type":                              "api",
 		"email":                                  baseURL,
 		"custom_headers":                         cloneCustomHeaders(customHeaders),
+	}
+	// An omitted option preserves the choice only on the same relay.
+	if !auth.CustomResponsesRelay(baseURL) {
+		credentials[auth.IgnoreDefaultTierKey] = false
+	} else if req.IgnoreDefaultTier != nil {
+		credentials[auth.IgnoreDefaultTierKey] = *req.IgnoreDefaultTier
 	}
 	if req.ResponsesIdentityMode != nil {
 		credentials[auth.ResponsesIdentityModeCredentialKey] = auth.NormalizeResponsesIdentityMode(*req.ResponsesIdentityMode)
@@ -8707,6 +8721,7 @@ func (h *Handler) GetUsageLogs(c *gin.Context) {
 				writeInternalError(c, err)
 				return
 			}
+			h.enrichUsageLogLocations(ctx, result.Logs)
 			c.JSON(http.StatusOK, result)
 			return
 		}
@@ -8739,6 +8754,7 @@ func (h *Handler) GetUsageLogs(c *gin.Context) {
 	if logs == nil {
 		logs = []*database.UsageLog{}
 	}
+	h.enrichUsageLogLocations(ctx, logs)
 	c.JSON(http.StatusOK, usageLogsResponse{Logs: logs})
 }
 
@@ -9476,6 +9492,7 @@ func (h *Handler) DeleteAPIKey(c *gin.Context) {
 // ==================== Settings ====================
 
 type settingsResponse struct {
+	database.PersistentSettings
 	SiteName                            string `json:"site_name"`
 	SiteLogo                            string `json:"site_logo"`
 	BackgroundImage                     string `json:"background_image"`
@@ -9511,6 +9528,7 @@ type settingsResponse struct {
 	AutoCleanExpired                    bool   `json:"auto_clean_expired"`
 	AutoResetCreditsEnabled             bool   `json:"auto_reset_credits_enabled"`
 	AutoResetCreditsOnExhaustionEnabled bool   `json:"auto_reset_credits_on_exhaustion_enabled"`
+	AutoResetCredits5hExhaustionEnabled bool   `json:"auto_reset_credits_on_5h_exhaustion_enabled"`
 	AutoResetCreditsBeforeExpiryMin     int    `json:"auto_reset_credits_before_expiry_min"`
 	AutoActivate5hWindowEnabled         bool   `json:"auto_activate_5h_window_enabled"`
 	ProxyPoolEnabled                    bool   `json:"proxy_pool_enabled"`
@@ -9689,6 +9707,10 @@ type settingsResponse struct {
 type rawJSON = json.RawMessage
 
 type updateSettingsReq struct {
+	PersistentFirstTokenTimeoutSec      *int                             `json:"persistent_first_token_timeout_seconds"`
+	PersistentSilenceExempt             *bool                            `json:"persistent_silence_exempt"`
+	BackgroundResponsesEnabled          *bool                            `json:"background_responses_enabled"`
+	ResponseBindingTTLHours             *int                             `json:"response_binding_ttl_hours"`
 	SiteName                            *string                          `json:"site_name"`
 	SiteLogo                            *string                          `json:"site_logo"`
 	BackgroundImage                     *string                          `json:"background_image"`
@@ -9722,6 +9744,7 @@ type updateSettingsReq struct {
 	AutoCleanExpired                    *bool                            `json:"auto_clean_expired"`
 	AutoResetCreditsEnabled             *bool                            `json:"auto_reset_credits_enabled"`
 	AutoResetCreditsOnExhaustionEnabled *bool                            `json:"auto_reset_credits_on_exhaustion_enabled"`
+	AutoResetCredits5hExhaustionEnabled *bool                            `json:"auto_reset_credits_on_5h_exhaustion_enabled"`
 	AutoResetCreditsBeforeExpiryMin     *int                             `json:"auto_reset_credits_before_expiry_min"`
 	AutoActivate5hWindowEnabled         *bool                            `json:"auto_activate_5h_window_enabled"`
 	ProxyPoolEnabled                    *bool                            `json:"proxy_pool_enabled"`
@@ -10518,6 +10541,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 	runtimeCfg := proxy.CurrentRuntimeSettings()
 	autoResetCreditsEnabled := runtimeCfg.AutoResetCreditsEnabled
 	autoResetCreditsOnExhaustionEnabled := runtimeCfg.AutoResetCreditsOnExhaustionEnabled
+	autoResetCredits5hExhaustionEnabled := runtimeCfg.AutoResetCredits5hExhaustionEnabled
 	autoResetCreditsBeforeExpiryMin := runtimeCfg.AutoResetCreditsBeforeExpiryMin
 	autoActivate5hWindowEnabled := runtimeCfg.AutoActivate5hWindowEnabled
 	// uTLS 优雅关闭等待上限（issue #446）：与自动消费同款，数据库是多实例下的权威来源。
@@ -10525,6 +10549,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 	if dbSettings != nil {
 		autoResetCreditsEnabled = dbSettings.AutoResetCreditsEnabled
 		autoResetCreditsOnExhaustionEnabled = dbSettings.AutoResetCreditsOnExhaustionEnabled
+		autoResetCredits5hExhaustionEnabled = dbSettings.AutoResetCredits5hExhaustionEnabled
 		autoResetCreditsBeforeExpiryMin = dbSettings.AutoResetCreditsBeforeExpiryMin
 		autoActivate5hWindowEnabled = dbSettings.AutoActivate5hWindowEnabled
 		utlsShutdownTimeoutMinutes = database.NormalizeUTLSShutdownTimeoutMinutes(dbSettings.UTLSShutdownTimeoutMinutes)
@@ -10538,6 +10563,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 	modelCooldownSettings := h.store.GetModelCooldownSettings()
 	continuousRetryPolicy := h.store.GetContinuousRetryPolicy()
 	c.JSON(http.StatusOK, settingsResponse{
+		PersistentSettings:                  runtimeCfg.PersistentSettings,
 		antigravityOAuthSettingsView:        currentAntigravityOAuthSettingsView(),
 		SiteName:                            branding.SiteName,
 		SiteLogo:                            branding.SiteLogo,
@@ -10587,6 +10613,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		AutoCleanExpired:                    h.store.GetAutoCleanExpired(),
 		AutoResetCreditsEnabled:             autoResetCreditsEnabled,
 		AutoResetCreditsOnExhaustionEnabled: autoResetCreditsOnExhaustionEnabled,
+		AutoResetCredits5hExhaustionEnabled: autoResetCredits5hExhaustionEnabled,
 		AutoResetCreditsBeforeExpiryMin:     autoResetCreditsBeforeExpiryMin,
 		AutoActivate5hWindowEnabled:         autoActivate5hWindowEnabled,
 		ProxyPoolEnabled:                    h.store.GetProxyPoolEnabled(),
@@ -11109,6 +11136,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	modelPricingSyncURL := ""
 	persistedAutoResetCreditsEnabled := false
 	persistedAutoResetCreditsOnExhaustionEnabled := false
+	persistedAutoResetCredits5hExhaustionEnabled := false
 	persistedAutoResetCreditsBeforeExpiryMin := 60
 	persistedAutoActivate5hWindowEnabled := false
 	codexImagesMainModel := ""
@@ -11121,6 +11149,36 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	if settingsErr != nil {
 		writeError(c, http.StatusInternalServerError, "读取现有设置失败："+settingsErr.Error())
 		return
+	}
+	persistentChanged := req.PersistentFirstTokenTimeoutSec != nil || req.PersistentSilenceExempt != nil || req.BackgroundResponsesEnabled != nil || req.ResponseBindingTTLHours != nil
+	persistent := database.DefaultPersistentSettings()
+	var persistentJSON string
+	if persistentChanged {
+		if existingSettings != nil {
+			persistent = database.ParsePersistentSettings(existingSettings.PersistentSettingsJSON)
+		}
+		if v := req.PersistentFirstTokenTimeoutSec; v != nil {
+			persistent.PersistentFirstTokenTimeoutSec = *v
+		}
+		if v := req.PersistentSilenceExempt; v != nil {
+			persistent.PersistentSilenceExempt = *v
+		}
+		if v := req.BackgroundResponsesEnabled; v != nil {
+			persistent.BackgroundResponsesEnabled = *v
+		}
+		if v := req.ResponseBindingTTLHours; v != nil {
+			persistent.ResponseBindingTTLHours = *v
+		}
+		if !persistent.Valid() {
+			writeError(c, http.StatusBadRequest, "持续模式首 Token 超时应为 0–86400 秒，响应绑定保留时间应为 25–168 小时")
+			return
+		}
+		encoded, err := json.Marshal(persistent)
+		if err != nil {
+			writeError(c, http.StatusInternalServerError, "持续模式设置编码失败")
+			return
+		}
+		persistentJSON = string(encoded)
 	}
 	if existingSettings != nil {
 		currentAdminSecret = existingSettings.AdminSecret
@@ -11136,6 +11194,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		modelPricingSyncURL = existingSettings.ModelPricingSyncURL
 		persistedAutoResetCreditsEnabled = existingSettings.AutoResetCreditsEnabled
 		persistedAutoResetCreditsOnExhaustionEnabled = existingSettings.AutoResetCreditsOnExhaustionEnabled
+		persistedAutoResetCredits5hExhaustionEnabled = existingSettings.AutoResetCredits5hExhaustionEnabled
 		persistedAutoResetCreditsBeforeExpiryMin = existingSettings.AutoResetCreditsBeforeExpiryMin
 		persistedAutoActivate5hWindowEnabled = existingSettings.AutoActivate5hWindowEnabled
 		codexImagesMainModel = existingSettings.CodexImagesMainModel
@@ -11226,12 +11285,14 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	previousMaxConcurrency := h.store.GetMaxConcurrency()
 	previousAutoResetCreditsEnabled := runtimeCfg.AutoResetCreditsEnabled
 	previousAutoResetCreditsOnExhaustionEnabled := runtimeCfg.AutoResetCreditsOnExhaustionEnabled
+	previousAutoResetCredits5hExhaustionEnabled := runtimeCfg.AutoResetCredits5hExhaustionEnabled
 	previousAutoResetCreditsBeforeExpiryMin := runtimeCfg.AutoResetCreditsBeforeExpiryMin
 	previousAutoActivate5hWindowEnabled := runtimeCfg.AutoActivate5hWindowEnabled
 	// 数据库是多实例下的权威来源；用持久值作为本次 partial update 的基线，
 	// 避免旧实例保存无关字段时把自动消费配置回滚成自己的陈旧快照。
 	runtimeCfg.AutoResetCreditsEnabled = persistedAutoResetCreditsEnabled
 	runtimeCfg.AutoResetCreditsOnExhaustionEnabled = persistedAutoResetCreditsOnExhaustionEnabled
+	runtimeCfg.AutoResetCredits5hExhaustionEnabled = persistedAutoResetCredits5hExhaustionEnabled
 	runtimeCfg.AutoResetCreditsBeforeExpiryMin = persistedAutoResetCreditsBeforeExpiryMin
 	runtimeCfg.AutoActivate5hWindowEnabled = persistedAutoActivate5hWindowEnabled
 	runtimeCfg.UTLSShutdownTimeoutMin = persistedUTLSShutdownTimeoutMinutes
@@ -11248,6 +11309,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	continuousRetryChanged := req.ContinuousRetryEnabled != nil || req.ContinuousRetryCatchAll != nil || req.ContinuousRetryCategories != nil || req.ContinuousRetryStatusCodes != nil || req.ContinuousRetryErrorCodes != nil || req.ContinuousRetryMaxDurationSeconds != nil
 	utlsShutdownTimeoutMinutes := persistedUTLSShutdownTimeoutMinutes
 	autoResetCreditsChanged := (req.AutoResetCreditsOnExhaustionEnabled != nil && *req.AutoResetCreditsOnExhaustionEnabled != persistedAutoResetCreditsOnExhaustionEnabled) ||
+		(req.AutoResetCredits5hExhaustionEnabled != nil && *req.AutoResetCredits5hExhaustionEnabled != persistedAutoResetCredits5hExhaustionEnabled) ||
 		(req.AutoResetCreditsEnabled != nil && *req.AutoResetCreditsEnabled != persistedAutoResetCreditsEnabled) ||
 		(req.AutoResetCreditsBeforeExpiryMin != nil && *req.AutoResetCreditsBeforeExpiryMin != persistedAutoResetCreditsBeforeExpiryMin)
 	autoActivate5hChanged := req.AutoActivate5hWindowEnabled != nil && *req.AutoActivate5hWindowEnabled != persistedAutoActivate5hWindowEnabled
@@ -11999,6 +12061,9 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		h.store.SetIgnoreUsageLimitStatus(*req.IgnoreUsageLimitStatus)
 		log.Printf("设置已更新: ignore_usage_limit_status = %t", *req.IgnoreUsageLimitStatus)
 	}
+	if req.AutoResetCredits5hExhaustionEnabled != nil {
+		runtimeCfg.AutoResetCredits5hExhaustionEnabled = *req.AutoResetCredits5hExhaustionEnabled
+	}
 	if req.AutoResetCreditsOnExhaustionEnabled != nil {
 		runtimeCfg.AutoResetCreditsOnExhaustionEnabled = *req.AutoResetCreditsOnExhaustionEnabled
 	}
@@ -12021,6 +12086,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	if autoResetCreditsChanged {
 		effectiveRuntimeCfg.AutoResetCreditsEnabled = previousAutoResetCreditsEnabled
 		effectiveRuntimeCfg.AutoResetCreditsOnExhaustionEnabled = previousAutoResetCreditsOnExhaustionEnabled
+		effectiveRuntimeCfg.AutoResetCredits5hExhaustionEnabled = previousAutoResetCredits5hExhaustionEnabled
 		effectiveRuntimeCfg.AutoResetCreditsBeforeExpiryMin = previousAutoResetCreditsBeforeExpiryMin
 	}
 	if autoActivate5hChanged {
@@ -12251,6 +12317,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 
 	// 持久化保存到数据库
 	systemSettings := &database.SystemSettings{
+		PersistentSettingsJSON:              persistentJSON,
 		SiteName:                            siteName,
 		SiteLogo:                            siteLogo,
 		MaxConcurrency:                      maxConcurrencyToApply,
@@ -12280,6 +12347,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		AutoCleanExpired:                    h.store.GetAutoCleanExpired(),
 		AutoResetCreditsEnabled:             runtimeCfg.AutoResetCreditsEnabled,
 		AutoResetCreditsOnExhaustionEnabled: runtimeCfg.AutoResetCreditsOnExhaustionEnabled,
+		AutoResetCredits5hExhaustionEnabled: runtimeCfg.AutoResetCredits5hExhaustionEnabled,
 		AutoResetCreditsBeforeExpiryMin:     runtimeCfg.AutoResetCreditsBeforeExpiryMin,
 		AutoActivate5hWindowEnabled:         runtimeCfg.AutoActivate5hWindowEnabled,
 		ProxyPoolEnabled:                    h.store.GetProxyPoolEnabled(),
@@ -12401,6 +12469,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 	if err != nil {
 		log.Printf("无法持久化保存设置: %v", err)
+		if persistentChanged {
+			writeError(c, http.StatusInternalServerError, "保存持续模式设置失败，设置未生效")
+			return
+		}
 		if req.BackgroundQuietHours != nil {
 			writeError(c, http.StatusInternalServerError, "保存巡检暂停时段失败，设置未生效")
 			return
@@ -12497,7 +12569,13 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		}
 		runtimeCfg.CodexImagesMainModel = codexImagesMainModel
 		runtimeCfg.CodexImagesNativeEnabled = codexImagesNativeEnabled
+		if persistentChanged {
+			runtimeCfg.PersistentSettings = persistent
+		}
 		proxy.UpdateRuntimeSettings(func(current proxy.RuntimeSettings) proxy.RuntimeSettings {
+			if persistentChanged {
+				current.PersistentSettings = persistent
+			}
 			current.CodexImagesMainModel = codexImagesMainModel
 			current.CodexImagesNativeEnabled = codexImagesNativeEnabled
 			return current
@@ -12649,6 +12727,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	activePromptFilter := h.store.GetPromptFilterConfigSnapshot()
 
 	c.JSON(http.StatusOK, settingsResponse{
+		PersistentSettings:                  runtimeCfg.PersistentSettings,
 		antigravityOAuthSettingsView:        currentAntigravityOAuthSettingsView(),
 		SiteName:                            siteName,
 		SiteLogo:                            siteLogo,
@@ -12698,6 +12777,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		AutoCleanExpired:                    h.store.GetAutoCleanExpired(),
 		AutoResetCreditsEnabled:             runtimeCfg.AutoResetCreditsEnabled,
 		AutoResetCreditsOnExhaustionEnabled: runtimeCfg.AutoResetCreditsOnExhaustionEnabled,
+		AutoResetCredits5hExhaustionEnabled: runtimeCfg.AutoResetCredits5hExhaustionEnabled,
 		AutoResetCreditsBeforeExpiryMin:     runtimeCfg.AutoResetCreditsBeforeExpiryMin,
 		AutoActivate5hWindowEnabled:         runtimeCfg.AutoActivate5hWindowEnabled,
 		ProxyPoolEnabled:                    h.store.GetProxyPoolEnabled(),
