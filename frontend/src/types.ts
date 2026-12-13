@@ -547,6 +547,7 @@ export interface AccountRow {
   models?: string[]
   models_source?: 'manual' | 'upstream'
   model_mapping?: string
+  ignore_default_tier_downgrade?: boolean
   responses_identity_mode?: ResponsesIdentityMode
   codex_client_metadata_mode?: CodexClientMetadataMode
   codex_passthrough_mode?: CodexPassthroughMode
@@ -1214,6 +1215,7 @@ export interface AddOpenAIResponsesAccountRequest {
   balance_query_url?: string
   models: string[]
   model_mapping?: string
+  ignore_default_tier_downgrade?: boolean
   responses_identity_mode?: ResponsesIdentityMode
   codex_client_metadata_mode?: CodexClientMetadataMode
   codex_passthrough_mode?: CodexPassthroughMode
@@ -1229,6 +1231,7 @@ export interface UpdateOpenAIResponsesAccountRequest {
   balance_query_url?: string
   models: string[]
   model_mapping?: string
+  ignore_default_tier_downgrade?: boolean
   responses_identity_mode?: ResponsesIdentityMode
   codex_client_metadata_mode?: CodexClientMetadataMode
   codex_passthrough_mode?: CodexPassthroughMode
@@ -2385,6 +2388,7 @@ export interface SystemSettings {
   auto_clean_error: boolean
   auto_clean_expired: boolean
   auto_reset_credits_on_exhaustion_enabled: boolean
+  auto_reset_credits_on_5h_exhaustion_enabled: boolean
   auto_reset_credits_enabled: boolean
   auto_reset_credits_before_expiry_min: number
   auto_activate_5h_window_enabled: boolean
@@ -2551,6 +2555,10 @@ export interface SystemSettings {
   stream_flush_interval_ms: number
   first_token_mode: 'strict' | 'loose' | string
   first_token_timeout_seconds: number
+  persistent_first_token_timeout_seconds: number
+  persistent_silence_exempt: boolean
+  background_responses_enabled: boolean
+  response_binding_ttl_hours: number
   first_token_excludes_ws_acquire: boolean
   billing_tier_policy: 'actual' | 'requested' | string
   models_list_read_max_bytes: number
@@ -3821,6 +3829,7 @@ export interface UsageLog {
   // 上游渠道(codex/grok),写入时固化;历史行回填,可能为空
   channel?: string
   client_ip: string
+  client_ip_location?: string
   client_user_agent: string
   upstream_user_agent: string
   user_agent_overridden: boolean
@@ -3850,6 +3859,10 @@ export interface UsageLog {
   reasoning_tokens: number
   first_token_ms: number
   ws_acquire_ms?: number
+  upstream_connect_ms?: number
+  upstream_sent_ms?: number
+  upstream_header_ms?: number
+  upstream_first_token_ms?: number
   reasoning_effort: string
   inbound_endpoint: string
   upstream_endpoint: string
