@@ -77,6 +77,8 @@ func (h *Handler) buildAccountResponse(
 	var grokBilling json.RawMessage
 	var antigravityQuota json.RawMessage
 	var antigravityPermissions json.RawMessage
+	var antigravityDeclaredModels []string
+	models := row.GetCredentialStringSlice("models")
 	if isGrokAccount {
 		if strings.TrimSpace(row.GetCredential("api_key")) != "" {
 			grokAuthKind = auth.GrokAuthKindAPIKey
@@ -91,7 +93,23 @@ func (h *Handler) buildAccountResponse(
 		}
 	}
 	if isAntigravityAccount {
-		antigravityQuota = antigravityPublishedQuotaJSON(row.GetCredential("antigravity_quota"))
+		quota := antigravityQuotaFromRow(row)
+		if antigravityAuthKind == auth.AntigravityAuthKindAPIKey {
+			if includeDetails {
+				antigravityDeclaredModels = models
+			}
+			models = googleInteractionsAdminModels(models)
+		} else {
+			if len(models) == 0 {
+				models = auth.AntigravityDefaultModelIDs()
+			}
+			models = antigravityPublishedModels(antigravityVisibleModels(models, quota))
+		}
+		if quota != nil {
+			if encoded, err := json.Marshal(antigravityPublishedQuota(*quota)); err == nil {
+				antigravityQuota = encoded
+			}
+		}
 		if raw := strings.TrimSpace(row.GetCredential("antigravity_permissions")); raw != "" && json.Valid([]byte(raw)) {
 			antigravityPermissions = json.RawMessage(raw)
 		} else if raw := strings.TrimSpace(row.GetCredential("antigravity_entitlements")); raw != "" && json.Valid([]byte(raw)) {
@@ -265,6 +283,7 @@ func (h *Handler) buildAccountResponse(
 		OpenCodeUsage:                openCodeUsageForRow(row, isOpenCodeAccount),
 		ClaudeBaseURL:                row.GetCredential(auth.ClaudeBaseURLCredentialKey),
 		AntigravityAuthKind:          antigravityAuthKind,
+		AntigravityDeclaredModels:    antigravityDeclaredModels,
 		AgentIdentity:                isAgentIdentityCredentialRow(row),
 		GrokAuthKind:                 grokAuthKind,
 		GrokPlan:                     grokPlan,
@@ -280,7 +299,7 @@ func (h *Handler) buildAccountResponse(
 		AntigravitySyncWarning:       row.GetCredential("antigravity_sync_warning"),
 		BaseURL:                      baseURL,
 		BalanceQueryURL:              balanceQueryURL,
-		Models:                       row.GetCredentialStringSlice("models"),
+		Models:                       models,
 		ModelMapping:                 modelMapping,
 		ResponsesIdentityMode:        responsesIdentityMode,
 		IgnoreDefaultTier:            includeDetails && isOpenAIResponsesAccount && row.GetCredentialBool(auth.IgnoreDefaultTierKey) && auth.CustomResponsesRelay(baseURL),
@@ -326,9 +345,6 @@ func (h *Handler) buildAccountResponse(
 		resp.ModelsSource = row.CodexModelState().Source
 	}
 
-	if isAntigravityAccount {
-		resp.Models = antigravityPublishedModelsOrDefault(row.GetCredentialStringSlice("models"))
-	}
 	resp.AutoPause5hThreshold = accountQuotaAutoPauseThreshold(row, "auto_pause_5h_threshold")
 	resp.AutoPause7dThreshold = accountQuotaAutoPauseThreshold(row, "auto_pause_7d_threshold")
 	resp.AutoPause5hDisabled = row.GetCredentialBool("auto_pause_5h_disabled")
@@ -586,6 +602,7 @@ func stripAccountDetailFields(resp *accountResponse) {
 		return
 	}
 	resp.ModelMapping = ""
+	resp.AntigravityDeclaredModels = nil
 	resp.ResponsesIdentityMode = ""
 	resp.IgnoreDefaultTier = false
 	resp.CodexClientMetadataMode = ""

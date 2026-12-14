@@ -44,6 +44,7 @@ func upstreamErrorConsoleBody(body []byte) string {
 	if len(bytes.TrimSpace(body)) > 0 && !gjson.ValidBytes(body) {
 		return fmt.Sprintf("[non-JSON upstream body omitted; %d bytes]", len(body))
 	}
+	body = googleQuotaErrorLogBody(body)
 	truncated := false
 	if len(body) > consoleUpstreamErrorLogMaxBytes {
 		body = body[:consoleUpstreamErrorLogMaxBytes]
@@ -195,8 +196,8 @@ func (h *Handler) withModelCooldownFilter(ctx context.Context, model string, fil
 
 // antigravityRequestCooldownKeys 解析 public model 对应的 wireModel 与（Argon / 普通 Gemini）
 // 各自共享的 familyKey，供跨实例三键冷却检查使用。wireModel 取自模型目录
-// （AntigravityWireModelID），与 antigravityResolvePublicModelForAccount 对受支持账号返回
-// 的 wire 完全一致；账号是否具备该 wire 支撑已由 antigravityChannelAccountFilter 单独把关，
+// （AntigravityWireModelID），只适用于 OAuth。API Key 账号需按各自映射解析实际 Gemini ID。
+// 账号是否具备该 wire 支撑已由 antigravityChannelAccountFilter 单独把关，
 // 这里只负责冷却键。非 Gemini 模型的 familyKey 为空串。
 func antigravityRequestCooldownKeys(model string) (wireModel string, familyKey string) {
 	wireModel, _ = AntigravityWireModelID(model)
@@ -221,15 +222,30 @@ func (h *Handler) withRequestModelCooldownFilter(c *gin.Context, ctx context.Con
 	if h == nil || h.store == nil {
 		return filter
 	}
+	var standard auth.AccountFilter
 	switch requestUpstreamChannel(c) {
 	case database.UpstreamChannelAntigravity:
 		wireModel, familyKey := antigravityRequestCooldownKeys(model)
-		return h.store.WithAntigravityCooldownFilterContext(ctx, model, wireModel, familyKey, filter)
+		standard = h.store.WithAntigravityCooldownFilterContext(ctx, model, wireModel, familyKey, filter)
 	case database.UpstreamChannelAuto:
 		wireModel, familyKey := antigravityRequestCooldownKeys(model)
-		return h.store.WithAntigravityAwareCooldownFilterContext(ctx, model, wireModel, familyKey, filter)
+		standard = h.store.WithAntigravityAwareCooldownFilterContext(ctx, model, wireModel, familyKey, filter)
 	default:
 		return h.store.WithModelCooldownFilterContext(ctx, model, filter)
+	}
+	if !auth.AntigravityExperimentalInteractionsEnabled() {
+		return standard
+	}
+	return func(account *auth.Account) bool {
+		if account.AntigravityAuthKind() != auth.AntigravityAuthKindAPIKey {
+			return standard(account)
+		}
+		wire, ok := antigravityResolvePublicModelForAccount(account, model)
+		if !ok {
+			return false
+		}
+		family := antigravityGeminiQuotaCooldownKey(model, wire)
+		return h.store.WithAntigravityCooldownFilterContext(ctx, model, wire, family, filter)(account)
 	}
 }
 
@@ -510,6 +526,15 @@ func (h *Handler) applyUpstreamChannelFilter(c *gin.Context, effectiveModel stri
 }
 
 func (h *Handler) applyUpstreamChannelFilterWithGate(c *gin.Context, effectiveModel string, filter auth.AccountFilter, gate modelRateLimitGate) auth.AccountFilter {
+	// A synthetic base can authorize a tier only on an OAuth account that
+	// still has the same grouping when the scheduler selects it.
+	if base := antigravityDynamicRequestBase(c, effectiveModel); base != "" {
+		previous := filter
+		filter = func(account *auth.Account) bool {
+			current, _, ok := account.AntigravityModelEffort(effectiveModel)
+			return ok && current == base && (previous == nil || previous(account))
+		}
+	}
 	combine := func(channelFilter auth.AccountFilter) auth.AccountFilter {
 		return func(account *auth.Account) bool {
 			return channelFilter(account) && (filter == nil || filter(account))
@@ -765,6 +790,9 @@ func (h *Handler) modelSupportedByAccountMapping(model string) bool {
 			continue
 		}
 		if account.IsAntigravityAPI() {
+			if !account.AntigravityDispatchEnabled() {
+				continue
+			}
 			if _, ok := antigravityResolvePublicModelForAccount(account, model); ok {
 				return true
 			}
@@ -4247,7 +4275,10 @@ func (h *Handler) Responses(c *gin.Context) {
 		return
 	}
 
-	supportedModels := h.supportedModelIDs(c.Request.Context())
+	// Use the same registry snapshot for validation, tier conflicts and dispatch.
+	catalog, _ := ListModelCatalog(c.Request.Context(), h.db)
+	registryIDs := catalog.supportedIDs()
+	supportedModels := h.supportedModelIDsWithAccounts(registryIDs)
 	upstreamChannel := requestUpstreamChannel(c)
 	var requestModel, mappedModel string
 	var mappingApplied bool
@@ -4283,6 +4314,15 @@ func (h *Handler) Responses(c *gin.Context) {
 	} else {
 		rememberDaybreakRequest(c, rawBody)
 		rawBody, requestModel, mappedModel, mappingApplied = h.applyConfiguredModelMappingToBody(rawBody, supportedModels)
+	}
+	dynamic, dynamicErr := h.resolveAntigravityDynamicTier(c, mappedModel, extractReasoningEffort(rawBody), &catalog)
+	if dynamicErr != nil {
+		api.SendError(c, dynamicErr)
+		return
+	}
+	if dynamic.base != "" {
+		mappedModel = dynamic.id()
+		rawBody, _ = sjson.SetBytes(rawBody, "model", mappedModel)
 	}
 	rawBody, _ = normalizePortableResponsesCompactionHistory(rawBody)
 	setRawRequestBody(c, rawBody)
@@ -4437,7 +4477,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	if releaseAPIKeyConcurrency != nil {
 		defer releaseAPIKeyConcurrency()
 	}
-	allowCodexAccounts := modelIDInList(effectiveModel, SupportedModelIDs(c.Request.Context(), h.db))
+	allowCodexAccounts := modelIDInList(effectiveModel, registryIDs)
 	// A pinned request keeps only capability checks; cooldowns and pool
 	// routing belong to the external scheduler.
 	rateLimitGate := h.requestModelRateLimitGate(c, effectiveModel, pin)
@@ -4747,14 +4787,21 @@ func (h *Handler) Responses(c *gin.Context) {
 				// owner-scoped, locally expanded body so a later function_call_output
 				// still carries the matching function_call/name history.
 				upstreamBody = codexBody
+				if account.AntigravityAuthKind() == auth.AntigravityAuthKindAPIKey {
+					// Preserve generation controls and schemas from the client. Only
+					// history expansion needs the owner-scoped Codex preparation.
+					upstreamBody = applyImageGenerationStripPolicy(c, prepareRelayResponsesBody(rawBody, false))
+					if bodyPreparation.PreviousResponseID != "" && expandedInputRaw != "" {
+						upstreamBody, _ = sjson.SetRawBytes(upstreamBody, "input", []byte(expandedInputRaw))
+					}
+				}
 			}
 			var mappedBody []byte
 			var mappedModel string
 			var accountMappingApplied bool
 			if account.IsAntigravityAPI() {
-				// Antigravity exposes only native public model IDs. Account-level
-				// OpenAI aliases are deliberately ignored so the adapter receives
-				// the public ID once and performs the single public->wire mapping.
+				// The Antigravity adapter handles account-specific mapping
+				// and tier resolution together, once per attempt.
 				mappedBody = upstreamBody
 			} else if nativeRemoteCompactionV2 {
 				mappedBody, mappedModel, accountMappingApplied = h.applyAccountCompactModelMappingToBody(upstreamBody, account, logModel, effectiveModel)
@@ -4782,11 +4829,12 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			resp, reqErr := executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
 				if account.IsAntigravityAPI() {
-					resp, err := ExecuteAntigravityResponsesRequest(upstreamCtx, account, attemptEffectiveModel, upstreamBody, isStream, proxyURL)
+					toolCtx := withAntigravityToolSession(upstreamCtx, apiKeyID, sessionIdentity)
+					resp, err := ExecuteAntigravityResponsesRequest(toolCtx, account, attemptEffectiveModel, upstreamBody, isStream, proxyURL)
 					if err != nil {
 						log.Printf("[antigravity] forwarding failed account=%d: %v", account.ID(), err)
 					}
-					upstreamEndpoint = antigravityUpstreamEndpoint(isStream)
+					upstreamEndpoint = antigravityGenerationEndpoint(account, isStream)
 					return resp, err
 				}
 				return ExecuteRelayStyleProtocolRequest(upstreamCtx, account, GrokProtocolResponses, rawBody, upstreamBody, proxyURL, downstreamHeaders)
@@ -5115,6 +5163,11 @@ func (h *Handler) Responses(c *gin.Context) {
 			c.Set("x-model", logModel)
 			c.Set("x-reasoning-effort", reasoningEffort)
 
+			// Stateless Interactions can continue a completed tool call only
+			// from owner-scoped history. Publish it after downstream commit.
+			cacheInteraction := apiKeyID > 0 && account.AntigravityAuthKind() == auth.AntigravityAuthKindAPIKey &&
+				gjson.GetBytes(rawBody, "store").Type != gjson.False
+			var interactionCompleted []byte
 			var firstTokenMs int
 			var usage *UsageInfo
 			var actualServiceTier string
@@ -5205,6 +5258,9 @@ func (h *Handler) Responses(c *gin.Context) {
 					}
 					parsed := gjson.ParseBytes(data)
 					eventType := normalizedUpstreamSSEEventType(sseEvent, data)
+					if cacheInteraction && eventType == "response.completed" && googleInteractionHasToolCall(parsed.Get("response")) {
+						interactionCompleted = append([]byte(nil), data...)
+					}
 					if persistentRelay != nil && (eventType == "response.completed" || eventType == "response.incomplete") {
 						if err := h.bindPersistentRelay(persistentRelay, parsed.Get("response")); err != nil {
 							log.Print("无法保存持续模式响应绑定")
@@ -5549,6 +5605,14 @@ func (h *Handler) Responses(c *gin.Context) {
 				copyGrokNativeResponseHeaders(c, resp.Header)
 				c.Data(http.StatusOK, nonStreamContentType, nonStreamResponseBody)
 				h.recordCompactionProvenanceFromPayload(context.Background(), account, nonStreamResponseBody)
+			}
+			if cacheInteraction && outcome.logStatusCode == http.StatusOK && writeErr == nil {
+				if !isStream && googleInteractionHasToolCall(gjson.ParseBytes(nonStreamResponseBody)) {
+					interactionCompleted, _ = sjson.SetRawBytes([]byte("{}"), "response", nonStreamResponseBody)
+				}
+				if len(interactionCompleted) > 0 {
+					cacheCompletedResponse(respCacheOwner, []byte(expandedInputRaw), interactionCompleted)
+				}
 			}
 			if outcome.logStatusCode != http.StatusOK {
 				log.Printf("OpenAI Responses 流异常结束 (account %d, status %d): %s，已转发约 %d 字符", account.ID(), outcome.logStatusCode, outcome.failureMessage, deltaCharCount)
@@ -7564,9 +7628,38 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	}
 	h.capturePromptRequestIngress(c, rawBody)
 
-	supportedModels := h.supportedModelIDs(c.Request.Context())
+	// Use the same registry snapshot for validation, tier conflicts and dispatch.
+	catalog, _ := ListModelCatalog(c.Request.Context(), h.db)
+	registryIDs := catalog.supportedIDs()
+	supportedModels := h.supportedModelIDsWithAccounts(registryIDs)
 	rememberDaybreakRequest(c, rawBody)
 	rawBody, requestModel, mappedModel, mappingApplied := h.applyConfiguredModelMappingToBody(rawBody, supportedModels)
+	// Resolve Interactions levels before checking key permissions. Otherwise
+	// an allowed bare model and a denied high tier could reach the same wire.
+	if h.shouldFoldGoogleInteractionsChat(c, mappedModel) {
+		var foldErr *api.APIError
+		rawBody, mappedModel, foldErr = antigravityFoldLogicalModelWithEffort(rawBody, mappedModel, extractReasoningEffort(rawBody))
+		if foldErr != nil {
+			api.SendError(c, foldErr)
+			return
+		}
+	}
+	tierCandidate := mappedModel
+	if requestUpstreamChannel(c) == database.UpstreamChannelAntigravity {
+		tierCandidate = requestModel
+	}
+	dynamic, dynamicErr := h.resolveAntigravityDynamicTier(c, tierCandidate, extractReasoningEffort(rawBody), &catalog)
+	if dynamicErr == nil && dynamic.base == "" && tierCandidate != mappedModel {
+		dynamic, dynamicErr = h.resolveAntigravityDynamicTier(c, mappedModel, extractReasoningEffort(rawBody), &catalog)
+	}
+	if dynamicErr != nil {
+		api.SendError(c, dynamicErr)
+		return
+	}
+	if dynamic.base != "" {
+		mappedModel = dynamic.id()
+		rawBody, _ = sjson.SetBytes(rawBody, "model", mappedModel)
+	}
 
 	// Validate request
 	validator := api.NewValidator(rawBody)
@@ -7655,7 +7748,8 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	// A pinned request keeps only capability checks; cooldowns and pool
 	// routing belong to the external scheduler.
 	rateLimitGate := h.requestModelRateLimitGate(c, effectiveModel, pin)
-	accountFilter := accountFilterForResponsesModelWithGate(logModel, effectiveModel, modelIDInList(effectiveModel, SupportedModelIDs(c.Request.Context(), h.db)), rateLimitGate)
+	accountFilter := accountFilterForResponsesModelWithGate(logModel, effectiveModel, modelIDInList(effectiveModel, registryIDs), rateLimitGate)
+	accountFilter = googleInteractionsChatTierFilter(c, effectiveModel, codexBody, accountFilter)
 	accountFilter = h.applyUpstreamChannelFilterWithGate(c, effectiveModel, accountFilter, rateLimitGate)
 	accountFilter = excludeClaudeAccountsFilter(accountFilter)
 	if pin != nil {
@@ -7804,7 +7898,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			upstreamEndpoint = relayUpstreamEndpointForProtocol(account, GrokProtocolChatCompletions, attemptEffectiveModel)
 		}
 		if account.IsAntigravityAPI() {
-			upstreamEndpoint = antigravityUpstreamEndpoint(true)
+			upstreamEndpoint = antigravityGenerationEndpoint(account, true)
 		}
 
 		// 提取 API Key 用于设备指纹稳定化
@@ -7861,12 +7955,20 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			// TranslateRequest 恒置 stream:true，非流式客户端也是在网关侧聚合的，
 			// 所以上游默认取流，不跟随下游 stream 标志。例外是非流式客户端要思考内容:
 			// 上游流式几乎不下发 thought 摘要,改取非流式再回放成 SSE（issue #752）。
-			// Antigravity 只认原生公共模型 ID，账号级 OpenAI 别名不参与映射。
+			toolCtx := withAntigravityToolSession(upstreamCtx, apiKeyID, sessionIdentity)
 			resp, reqErr = executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
 				if bufferAntigravity {
-					return ExecuteAntigravityResponsesRequestBuffered(upstreamCtx, account, attemptEffectiveModel, codexBody, proxyURL)
+					return ExecuteAntigravityResponsesRequestBuffered(toolCtx, account, attemptEffectiveModel, codexBody, proxyURL)
 				}
-				return ExecuteAntigravityResponsesRequest(upstreamCtx, account, attemptEffectiveModel, codexBody, true, proxyURL)
+				upstreamBody := codexBody
+				if account.AntigravityAuthKind() == auth.AntigravityAuthKindAPIKey {
+					var err error
+					upstreamBody, err = googleInteractionsControls(codexBody, rawBody, GrokProtocolChatCompletions)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return ExecuteAntigravityResponsesRequest(toolCtx, account, attemptEffectiveModel, upstreamBody, true, proxyURL)
 			})
 		} else if isRelayAccount {
 			upstreamBody := codexBody
