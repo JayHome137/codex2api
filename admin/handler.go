@@ -299,7 +299,8 @@ type chartCacheEntry struct {
 }
 
 const (
-	adminUsageStatsCacheNamespace = "admin:usage-stats"
+	// v2 增加 today_input_tokens，避免复用旧缓存把缺失字段当作零输入。
+	adminUsageStatsCacheNamespace = "admin:usage-stats:v2"
 	adminChartCacheNamespace      = "admin:chart-data"
 	// v2:响应结构新增 reconciliation 字段,升版命名空间让 Redis 里
 	// 部署前写入的旧条目失效,避免零值对账在滚动窗口内展示。
@@ -1843,6 +1844,7 @@ type accountResponse struct {
 	OpenCodeUsage                 json.RawMessage             `json:"opencode_usage,omitempty"`
 	ClaudeBaseURL                 string                      `json:"claude_base_url,omitempty"`
 	AntigravityAuthKind           string                      `json:"antigravity_auth_kind,omitempty"`
+	AntigravityDeclaredModels     []string                    `json:"antigravity_declared_models,omitempty"`
 	AgentIdentity                 bool                        `json:"agent_identity,omitempty"`
 	GrokAuthKind                  string                      `json:"grok_auth_kind,omitempty"`
 	GrokPlan                      *auth.GrokPlan              `json:"grok_plan,omitempty"`
@@ -8051,12 +8053,13 @@ func (h *Handler) GetChartData(c *gin.Context) {
 		bucketMinutes = 5
 	}
 
-	channel := parseUsageChannel(c)
+	dim, ok := parseUsageLogsFilter(c, startTime, endTime)
+	if !ok {
+		return
+	}
 
-	// Canonicalize moving ranges so periodic refreshes reuse the same result.
-	// The bucket width itself is the natural cache window for chart data.
-	cacheWindow := int64(bucketMinutes * 60)
-	cacheKey := fmt.Sprintf("%d|%d|%d|%s", startTime.Unix()/cacheWindow, endTime.Unix()/cacheWindow, bucketMinutes, channel)
+	// 与统计卡片同样按 30 秒归并移动区间，避免按小时或天分桶时不同的自定义区间共用图表。
+	cacheKey := fmt.Sprintf("%d|%d|%d|%s%s", startTime.Unix()/30, endTime.Unix()/30, bucketMinutes, dim.Channel, usageStatsDimensionCacheKey(dim))
 	h.chartCacheMu.RLock()
 	if entry, ok := h.chartCacheData[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
 		h.chartCacheMu.RUnlock()
@@ -8081,7 +8084,7 @@ func (h *Handler) GetChartData(c *gin.Context) {
 		return
 	}
 
-	result, err := h.db.GetChartAggregation(ctx, startTime, endTime, bucketMinutes, channel)
+	result, err := h.db.GetChartAggregationFiltered(ctx, startTime, endTime, bucketMinutes, dim.Channel, dim)
 	if err != nil {
 		writeInternalError(c, err)
 		return
@@ -9692,6 +9695,7 @@ type settingsResponse struct {
 	OAuthModelCooldownSeconds          int                              `json:"oauth_model_cooldown_seconds"`
 	OAuthModelCooldownBackoffEnabled   bool                             `json:"oauth_model_cooldown_backoff_enabled"`
 	OAuthUnsupportedCooldownSeconds    int                              `json:"oauth_unsupported_model_cooldown_seconds"`
+	UpstreamHeaderOverrides            map[string]string                `json:"upstream_header_overrides"`
 	CodexPlanModelAllowlists           map[string][]string              `json:"codex_plan_model_allowlists"`
 	CodexModelAutoSyncMode             string                           `json:"codex_model_auto_sync_mode"`
 	OutputGuardEnabled                 bool                             `json:"output_guard_enabled"`
@@ -9817,6 +9821,7 @@ type updateSettingsReq struct {
 	CodexPlanModelAllowlists            json.RawMessage                  `json:"codex_plan_model_allowlists"`
 	CodexModelAutoSyncMode              *string                          `json:"codex_model_auto_sync_mode"`
 	PayloadRules                        *string                          `json:"payload_rules"`
+	UpstreamHeaderOverrides             json.RawMessage                  `json:"upstream_header_overrides"`
 	ReasoningEffortModels               *string                          `json:"reasoning_effort_models"`
 	ResinURL                            *string                          `json:"resin_url"`
 	ResinPlatformName                   *string                          `json:"resin_platform_name"`
@@ -10694,6 +10699,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
 		CodexPlanModelAllowlists:            h.store.GetCodexPlanModelAllowlists(),
+		UpstreamHeaderOverrides:             runtimeCfg.UpstreamHeaderOverrides.Values(),
 		CodexModelAutoSyncMode:              h.store.GetCodexModelAutoSyncMode(),
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
@@ -10866,6 +10872,29 @@ func (h *Handler) updatePromptFilterCustomPatterns(c *gin.Context, patterns []pr
 	h.GetSettings(c)
 }
 
+// Inspect the original keys before converting to a map so repeated JSON keys
+// cannot silently replace each other. Case aliases are checked by the proxy.
+func parseUpstreamHeaderOverrides(raw json.RawMessage) (proxy.UpstreamHeaderOverrides, error) {
+	object := gjson.ParseBytes(raw)
+	if !object.IsObject() {
+		return proxy.UpstreamHeaderOverrides{}, fmt.Errorf("upstream_header_overrides 必须是 JSON 对象")
+	}
+	values := make(map[string]string)
+	var invalid error
+	object.ForEach(func(key, value gjson.Result) bool {
+		if _, exists := values[key.Str]; exists || value.Type != gjson.String {
+			invalid = fmt.Errorf("upstream_header_overrides 请求头名称不能重复，值必须是字符串")
+			return false
+		}
+		values[key.Str] = value.Str
+		return true
+	})
+	if invalid != nil {
+		return proxy.UpstreamHeaderOverrides{}, invalid
+	}
+	return proxy.NewUpstreamHeaderOverrides(values)
+}
+
 // parseCodexPlanModelAllowlists decodes a complete replacement. Plan keys mirror
 // the raw account plan filter, including distinct pro, prolite and promax tiers.
 func parseCodexPlanModelAllowlists(raw json.RawMessage) (map[string][]string, error) {
@@ -10936,6 +10965,17 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			return
 		}
 		req.CodexImagesMainModel = &normalized
+	}
+	var headerOverrides proxy.UpstreamHeaderOverrides
+	var headerValues map[string]string
+	if req.UpstreamHeaderOverrides != nil {
+		overrides, err := parseUpstreamHeaderOverrides(req.UpstreamHeaderOverrides)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		headerOverrides = overrides
+		headerValues = overrides.Values()
 	}
 	var codexPlanModelAllowlists map[string][]string
 	var codexModelAutoSyncMode string
@@ -12402,6 +12442,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
 		CodexPlanModelAllowlists:            codexPlanModelAllowlists,
+		UpstreamHeaderOverrides:             headerValues,
 		CodexModelAutoSyncMode:              codexModelAutoSyncMode,
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
@@ -12567,6 +12608,9 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			h.store.SetSessionSlotBuffer(time.Duration(sessionSlotBufferSeconds) * time.Second)
 			log.Printf("设置已更新: session_slot_buffer_seconds = %d", sessionSlotBufferSeconds)
 		}
+		if headerValues != nil {
+			runtimeCfg.UpstreamHeaderOverrides = headerOverrides
+		}
 		runtimeCfg.CodexImagesMainModel = codexImagesMainModel
 		runtimeCfg.CodexImagesNativeEnabled = codexImagesNativeEnabled
 		if persistentChanged {
@@ -12575,6 +12619,9 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		proxy.UpdateRuntimeSettings(func(current proxy.RuntimeSettings) proxy.RuntimeSettings {
 			if persistentChanged {
 				current.PersistentSettings = persistent
+			}
+			if headerValues != nil {
+				current.UpstreamHeaderOverrides = headerOverrides
 			}
 			current.CodexImagesMainModel = codexImagesMainModel
 			current.CodexImagesNativeEnabled = codexImagesNativeEnabled
@@ -12859,6 +12906,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
 		CodexPlanModelAllowlists:            h.store.GetCodexPlanModelAllowlists(),
+		UpstreamHeaderOverrides:             runtimeCfg.UpstreamHeaderOverrides.Values(),
 		CodexModelAutoSyncMode:              h.store.GetCodexModelAutoSyncMode(),
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
@@ -13585,7 +13633,7 @@ func (h *Handler) antigravityChannelModels() []string {
 			if account == nil || !account.IsAntigravityAPI() {
 				continue
 			}
-			collect(proxy.AntigravityPublishedModelIDs(account.AntigravityModels()))
+			collect(proxy.AntigravityAccountModelIDs(account))
 		}
 	}
 	if len(models) == 0 {

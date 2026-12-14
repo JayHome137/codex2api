@@ -100,7 +100,7 @@ Codex2API organizes upstream providers into dedicated channels that share unifie
 | **Codex (OpenAI)** | Refresh Token (OAuth PKCE), Access Token (AT-only), Responses Relay | `/v1/responses` (HTTP & WS), `/v1/chat/completions`, `/v1/messages` bridge, `/v1/images/*`, `/v1/responses/compact`, `/v1/alpha/search` | [API.md](docs/API.md) · [USAGE.md](docs/USAGE.md) |
 | **Claude (Anthropic)** | OAuth, Setup Token, API Key + Base URL | Native `/v1/messages` passthrough, protocol bridge fallback, subscription usage sampling | [API.md](docs/API.md#claude-凭据与原生-messages) |
 | **Grok (xAI)** | Grok credentials | Chat/Responses, Grok Imagine Images (`/v1/images/*`) & Videos (`/v1/videos/*`) | [API.md](docs/API.md#4-videos-grok-生视频) |
-| **Antigravity (Google)** | Browser/imported OAuth (`v1internal`), optional API Key (experimental, fail-closed) | Gemini / Cloud Code adapter, secret-bearing JSON/ZIP export, sanitized state & capability probing. API Key path (`v1beta/interactions`) requires `ANTIGRAVITY_ENABLE_EXPERIMENTAL_INTERACTIONS=true` and is not production-certified. | [ANTIGRAVITY.md](docs/ANTIGRAVITY.md) |
+| **Antigravity (Google)** | Browser/imported OAuth (`v1internal`), optional API Key (experimental, fail-closed) | Gemini / Cloud Code adapter, secret-bearing JSON/ZIP export, sanitized state & capability probing. Gemini Interactions supports JSON, SSE, tool calls and usage reporting. Regular API Key traffic requires `ANTIGRAVITY_ENABLE_EXPERIMENTAL_INTERACTIONS=true` and live verification is pending. | [ANTIGRAVITY.md](docs/ANTIGRAVITY.md) |
 | **Kiro** | Social OAuth (Google/GitHub), AWS Builder ID, IAM Identity Center, external IdP, API Key | Go port of [kiro.rs](https://github.com/ZyphrZero/kiro.rs); native `/v1/messages`, dedicated `/v1/responses` & `/v1/chat/completions` bridge with custom tools & web search | [KIRO.md](docs/KIRO.md) |
 | **OpenCode** | OpenCode channel accounts | OpenCode upstream routing, model sync, usage queries | [API.md](docs/API.md#opencode-渠道) |
 
@@ -278,7 +278,7 @@ Visit `/admin/` for the built-in management dashboard, plus standalone API-key-s
 | **Prompt Filter & Payload Rules** | `/admin/prompt-filter/overview` · `/admin/payload-rules/editor` | Guardrail rules, audit hit logs, JSON request body override/default rules |
 | **Usage & Model Pricing** | `/admin/usage` · `/admin/model-pricing` | Request logs, cost analytics, automated official model & price sync, per-image pricing |
 | **Operations & Monitoring** | `/admin/ops/overview` · `/ops/scheduler` · `/ops/runtime` · `/ops/errors` · `/admin/channel-monitor` | Scheduler board, response-context cache metrics, Go heap/GC, error diagnostics, channel health |
-| **Settings & Built-in Docs** | `/admin/settings` · `/admin/docs` | Runtime parameters, response-context budgets, interactive client integration guide & API reference |
+| **Settings & Built-in Docs** | `/admin/settings` · `/admin/docs` | Runtime parameters, global upstream request header overrides, response-context budgets, interactive client integration guide & API reference |
 | **Standalone User Portals** | `/image-studio` · `/key-usage` · `/account-portal` | Non-admin portals for teammates using their own API keys (image generation, quota lookup, account submission) |
 
 ---

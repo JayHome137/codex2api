@@ -40,7 +40,7 @@ func (h *Handler) GeminiListModels(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError("")))
 		return
 	}
-	models := geminiNativeModelEntries(h.scopedModels(ctx, row))
+	models := h.scopedGeminiEntries(ctx, row)
 	c.JSON(http.StatusOK, gin.H{"models": models})
 }
 
@@ -57,7 +57,12 @@ func (h *Handler) GeminiGetModel(c *gin.Context) {
 		})
 		return
 	}
-	if h.enforceAPIKeyLimitsAndReply(c, normalizeGeminiPublicModel(action)) {
+	modelID := normalizeGeminiPublicModel(action)
+	dynamic, _ := h.resolveAntigravityDynamicTier(c, modelID, "", nil)
+	if dynamic.base != "" {
+		modelID = dynamic.id()
+	}
+	if h.enforceAPIKeyLimitsAndReply(c, modelID) {
 		return
 	}
 	ctx := context.Background()
@@ -75,8 +80,7 @@ func (h *Handler) GeminiGetModel(c *gin.Context) {
 		})
 		return
 	}
-	modelID := normalizeGeminiPublicModel(action)
-	for _, entry := range geminiNativeModelEntries(h.scopedModels(ctx, row)) {
+	for _, entry := range h.scopedGeminiEntries(ctx, row) {
 		name, _ := entry["name"].(string)
 		if normalizeGeminiPublicModel(name) == modelID {
 			c.JSON(http.StatusOK, entry)
@@ -90,6 +94,18 @@ func (h *Handler) GeminiGetModel(c *gin.Context) {
 			"status":  "NOT_FOUND",
 		},
 	})
+}
+
+// Interactions accounts serve the OpenAI/Anthropic adapters only. The
+// native list and lookup must agree with the OAuth-only execution filter.
+func (h *Handler) scopedGeminiEntries(ctx context.Context, row *database.APIKeyRow) []map[string]any {
+	records := h.scopedModelRecords(ctx, row, nil)
+	for key, record := range records {
+		if !record.nativeGemini {
+			delete(records, key)
+		}
+	}
+	return geminiNativeModelEntries(scopedModelsFromRecords(records))
 }
 
 func geminiNativeModelEntries(models []api.Model) []map[string]any {
@@ -156,6 +172,14 @@ func (h *Handler) GeminiModelsAction(c *gin.Context) {
 		return
 	}
 
+	dynamic, dynamicErr := h.resolveAntigravityDynamicTier(c, model, geminiNativeThinkingLevel(rawBody), nil)
+	if dynamicErr != nil {
+		writeGeminiNativeError(c, http.StatusBadRequest, dynamicErr.Message)
+		return
+	}
+	if dynamic.base != "" {
+		model = dynamic.id()
+	}
 	switch method {
 	case "generateContent":
 		h.handleGeminiGenerateContent(c, model, rawBody, false)
@@ -172,6 +196,22 @@ func (h *Handler) GeminiModelsAction(c *gin.Context) {
 			},
 		})
 	}
+}
+
+// Gemini clients can mix REST and protobuf spellings at each nesting level.
+func geminiNativeThinkingLevel(body []byte) string {
+	for _, generation := range []string{"generationConfig", "generation_config"} {
+		config := gjson.GetBytes(body, generation)
+		for _, key := range []string{"thinkingConfig", "thinking_config"} {
+			thinking := config.Get(key)
+			for _, field := range []string{"thinkingLevel", "thinking_level"} {
+				if level := thinking.Get(field).String(); level != "" {
+					return level
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // geminiCountTokensInboundEndpoint 返回 native countTokens 入口的入站端点标识，

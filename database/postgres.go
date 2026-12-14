@@ -1497,6 +1497,7 @@ func (db *DB) migrate(ctx context.Context) error {
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_plan_model_allowlists TEXT NOT NULL DEFAULT '{}';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_model_auto_sync_mode TEXT NOT NULL DEFAULT 'off';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS payload_rules TEXT DEFAULT '{}';
+	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS upstream_header_overrides TEXT NOT NULL DEFAULT '{}';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS reasoning_effort_models TEXT DEFAULT '[]';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS background_refresh_interval_minutes INT DEFAULT 2;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS usage_probe_max_age_minutes INT DEFAULT 10;
@@ -2527,6 +2528,7 @@ type SystemSettings struct {
 	CodexPlanModelAllowlists           map[string][]string // nil preserves the current rules on update; an empty map clears them.
 	CodexModelAutoSyncMode             string              // Empty preserves the current mode on update.
 	PayloadRules                       string              // JSON: 请求体重写规则（default/override/append/filter 等规则组）
+	UpstreamHeaderOverrides            map[string]string   // nil preserves the current headers on update; an empty map clears them.
 	ReasoningEffortModels              string              // JSON: [{"model":"gpt-5.5","effort":"xhigh"}, ...]
 	BackgroundQuietHours               string
 	BackgroundRefreshIntervalMinutes   int
@@ -2770,7 +2772,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 	// 模板缓存列仍留在表里，读取后丢弃，避免改动既有 SELECT 列序。
 	var ignoredTurnStateTemplateCache bool
 	var ignoredTurnStateAccountMode string
-	var codexPlanModelAllowlists string
+	var codexPlanModelAllowlists, upstreamHeaderOverrides string
 	err := db.conn.QueryRowContext(ctx, `
 		SELECT COALESCE(site_name, 'CodexProxy'), COALESCE(site_logo, ''),
 		       max_concurrency, global_rpm, test_model, COALESCE(test_content, 'hi'), test_concurrency, proxy_url, pg_max_conns, redis_pool_size,
@@ -2896,7 +2898,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		       COALESCE(background_quiet_hours, '[]'),
 		       COALESCE(claude_oauth_keepalive_enabled, false),
 		       codex_plan_model_allowlists, codex_model_auto_sync_mode,
-		       COALESCE(disable_chat_completions, false), COALESCE(persistent_settings, '{}')
+		       COALESCE(disable_chat_completions, false), COALESCE(persistent_settings, '{}'), upstream_header_overrides
 			FROM system_settings WHERE id = 1
 		`).Scan(
 		&s.SiteName, &s.SiteLogo,
@@ -2988,7 +2990,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		&s.AutoResetCreditsOnExhaustionEnabled,
 		&s.AutoResetCredits5hExhaustionEnabled,
 		&s.CodexWSDownstreamKeepaliveSlots, &s.BackgroundQuietHours, &s.ClaudeOAuthKeepaliveEnabled,
-		&codexPlanModelAllowlists, &s.CodexModelAutoSyncMode, &s.DisableChatCompletions, &s.PersistentSettingsJSON,
+		&codexPlanModelAllowlists, &s.CodexModelAutoSyncMode, &s.DisableChatCompletions, &s.PersistentSettingsJSON, &upstreamHeaderOverrides,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -2998,6 +3000,11 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 	}
 	if err := json.Unmarshal([]byte(codexPlanModelAllowlists), &s.CodexPlanModelAllowlists); err != nil {
 		return nil, fmt.Errorf("read Codex plan model allowlists: %w", err)
+	}
+	// A malformed override must not disable unrelated settings, including admin authentication.
+	if err := json.Unmarshal([]byte(upstreamHeaderOverrides), &s.UpstreamHeaderOverrides); err != nil || s.UpstreamHeaderOverrides == nil {
+		log.Print("upstream_header_overrides 配置格式无效，已忽略")
+		s.UpstreamHeaderOverrides = map[string]string{}
 	}
 	if err := db.conn.QueryRowContext(ctx, `SELECT COALESCE(codex_synced_desktop_mac_build, ''),
 		COALESCE(codex_synced_desktop_windows_build, ''), COALESCE(codex_synced_vscode_build, '')
@@ -3176,6 +3183,15 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 		rules := string(encoded)
 		codexPlanModelAllowlists = &rules
 	}
+	var upstreamHeaderOverrides *string
+	if s.UpstreamHeaderOverrides != nil {
+		encoded, err := json.Marshal(s.UpstreamHeaderOverrides)
+		if err != nil {
+			return err
+		}
+		headers := string(encoded)
+		upstreamHeaderOverrides = &headers
+	}
 	quietHours, quietErr := NormalizeBackgroundQuietHours(s.BackgroundQuietHours)
 	if quietErr != nil {
 		return quietErr
@@ -3286,9 +3302,9 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 					codex_telemetry_timing_debug,
 					auto_reset_credits_on_exhaustion_enabled,
 					codex_ws_downstream_keepalive_slots, background_quiet_hours, claude_oauth_keepalive_enabled, codex_plan_model_allowlists, codex_model_auto_sync_mode,
-					codex_images_native_enabled, disable_chat_completions, auto_reset_credits_on_5h_exhaustion_enabled, persistent_settings
+					codex_images_native_enabled, disable_chat_completions, auto_reset_credits_on_5h_exhaustion_enabled, persistent_settings, upstream_header_overrides
 					)
-						VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $130, $131, $132, COALESCE($133, '{}'), COALESCE(NULLIF($134, ''), 'off'), $135, $136, $137, COALESCE(NULLIF($138, ''), '{}'))
+						VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $130, $131, $132, COALESCE($133, '{}'), COALESCE(NULLIF($134, ''), 'off'), $135, $136, $137, COALESCE(NULLIF($138, ''), '{}'), COALESCE($139, '{}'))
 				ON CONFLICT (id) DO UPDATE SET
 				site_name               = EXCLUDED.site_name,
 				site_logo               = EXCLUDED.site_logo,
@@ -3422,7 +3438,8 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 					codex_plan_model_allowlists = COALESCE($133, system_settings.codex_plan_model_allowlists),
 					codex_model_auto_sync_mode = COALESCE(NULLIF($134, ''), system_settings.codex_model_auto_sync_mode),
 					disable_chat_completions = EXCLUDED.disable_chat_completions,
-					persistent_settings = COALESCE(NULLIF($138, ''), system_settings.persistent_settings)
+					persistent_settings = COALESCE(NULLIF($138, ''), system_settings.persistent_settings),
+					upstream_header_overrides = COALESCE($139, system_settings.upstream_header_overrides)
 			`, NormalizeSiteName(s.SiteName), strings.TrimSpace(s.SiteLogo),
 		s.MaxConcurrency, s.GlobalRPM, s.TestModel, testContent, s.TestConcurrency, s.ProxyURL, s.PgMaxConns, s.RedisPoolSize,
 		s.AutoCleanUnauthorized, s.AutoCleanRateLimited, s.AdminSecret, s.AutoCleanFullUsage, s.ProxyPoolEnabled,
@@ -3480,7 +3497,7 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 		s.CodexTelemetryTimingDebug,
 		s.AutoResetCreditsOnExhaustionEnabled,
 		s.PreservePromptFilterCustomPatterns,
-		s.PreservePromptFilterReviewAPIKey, NormalizeCodexWSDownstreamKeepaliveSlots(s.CodexWSDownstreamKeepaliveSlots), quietHours, s.ClaudeOAuthKeepaliveEnabled, codexPlanModelAllowlists, s.CodexModelAutoSyncMode, s.CodexImagesNativeEnabled, s.DisableChatCompletions, s.AutoResetCredits5hExhaustionEnabled, s.PersistentSettingsJSON)
+		s.PreservePromptFilterReviewAPIKey, NormalizeCodexWSDownstreamKeepaliveSlots(s.CodexWSDownstreamKeepaliveSlots), quietHours, s.ClaudeOAuthKeepaliveEnabled, codexPlanModelAllowlists, s.CodexModelAutoSyncMode, s.CodexImagesNativeEnabled, s.DisableChatCompletions, s.AutoResetCredits5hExhaustionEnabled, s.PersistentSettingsJSON, upstreamHeaderOverrides)
 	return err
 }
 
@@ -5406,6 +5423,7 @@ type UsageStats struct {
 	TodayRequests      int64               `json:"today_requests"`
 	TodayTokens        int64               `json:"today_tokens"`
 	TodayPrompt        int64               `json:"today_prompt_tokens"`
+	TodayInput         int64               `json:"today_input_tokens"`
 	TodayCompletion    int64               `json:"today_completion_tokens"`
 	TodayCachedTokens  int64               `json:"today_cached_tokens"`
 	TodayCacheRate     float64             `json:"today_cache_rate"`
@@ -5518,6 +5536,7 @@ func (db *DB) getUsageStats(ctx context.Context, rangeStart, rangeEnd time.Time,
 		TodayRequests:      totals.Requests,
 		TodayTokens:        totals.Tokens,
 		TodayPrompt:        totals.Prompt,
+		TodayInput:         totals.Input,
 		TodayCompletion:    totals.Completion,
 		TodayCachedTokens:  totals.Cached,
 		TodayAccountBilled: totals.AccountBilled,
@@ -5573,18 +5592,19 @@ func (db *DB) getUsageStats(ctx context.Context, rangeStart, rangeEnd time.Time,
 
 // usageRangeTotals 是区间卡片用到的可加总计;均值在合并明细与汇总两部分后再算。
 type usageRangeTotals struct {
-	Requests, Tokens, Prompt, Completion, Cached int64
-	AccountBilled, UserBilled                    float64
-	DurationSum, DurationRows                    int64
-	FirstTokenSum, FirstTokenSamples             int64
-	CacheHits, Errors                            int64
-	RPM, TPM                                     int64
+	Requests, Tokens, Prompt, Input, Completion, Cached int64
+	AccountBilled, UserBilled                           float64
+	DurationSum, DurationRows                           int64
+	FirstTokenSum, FirstTokenSamples                    int64
+	CacheHits, Errors                                   int64
+	RPM, TPM                                            int64
 }
 
 func (t *usageRangeTotals) add(o usageRangeTotals) {
 	t.Requests += o.Requests
 	t.Tokens += o.Tokens
 	t.Prompt += o.Prompt
+	t.Input += o.Input
 	t.Completion += o.Completion
 	t.Cached += o.Cached
 	t.AccountBilled += o.AccountBilled
@@ -5639,7 +5659,7 @@ func (db *DB) usageRangeTotals(ctx context.Context, plan usageHourlyPlan, channe
 	scan := func(query string, args []interface{}) error {
 		var part usageRangeTotals
 		if err := db.conn.QueryRowContext(ctx, query, args...).Scan(
-			&part.Requests, &part.Tokens, &part.Prompt, &part.Completion, &part.Cached,
+			&part.Requests, &part.Tokens, &part.Prompt, &part.Input, &part.Completion, &part.Cached,
 			&part.AccountBilled, &part.UserBilled,
 			&part.DurationSum, &part.DurationRows, &part.FirstTokenSum, &part.FirstTokenSamples,
 			&part.CacheHits, &part.Errors, &part.RPM, &part.TPM,
@@ -5658,6 +5678,7 @@ func (db *DB) usageRangeTotals(ctx context.Context, plan usageHourlyPlan, channe
 				COUNT(*),
 				COALESCE(SUM(u.total_tokens), 0),
 				COALESCE(SUM(u.prompt_tokens), 0),
+				COALESCE(SUM(u.input_tokens), 0),
 				COALESCE(SUM(u.completion_tokens), 0),
 				COALESCE(SUM(u.cached_tokens), 0),
 				COALESCE(SUM(u.account_billed), 0),
@@ -5683,6 +5704,7 @@ func (db *DB) usageRangeTotals(ctx context.Context, plan usageHourlyPlan, channe
 				`+sumBigint("u.requests")+`,
 				`+sumBigint("u.total_tokens")+`,
 				`+sumBigint("u.prompt_tokens")+`,
+				`+sumBigint("u.input_tokens")+`,
 				`+sumBigint("u.completion_tokens")+`,
 				`+sumBigint("u.cached_tokens")+`,
 				COALESCE(SUM(u.account_billed), 0),
@@ -6108,18 +6130,22 @@ type AccountUsageDetail struct {
 
 // GetChartAggregation 在数据库层完成图表数据的分桶聚合（无需传输原始行）
 func (db *DB) GetChartAggregation(ctx context.Context, start, end time.Time, bucketMinutes int, channel string) (*ChartAggregation, error) {
-	channel = strings.TrimSpace(channel)
-	if db.isSQLite() {
-		return db.getChartAggregationSQLite(ctx, start, end, bucketMinutes, channel)
-	}
+	return db.GetChartAggregationFiltered(ctx, start, end, bucketMinutes, channel, UsageLogFilter{})
+}
 
+const usageChartWhere = `u.created_at >= $1 AND u.created_at < $2 AND u.status_code <> 499
+	AND TRIM(COALESCE(u.internal_reason, '')) = ''`
+
+// GetChartAggregationFiltered 让趋势和模型排行跟随 GetUsageStatsFiltered 的维度筛选，忽略状态类条件。
+func (db *DB) GetChartAggregationFiltered(ctx context.Context, start, end time.Time, bucketMinutes int, channel string, dim UsageLogFilter) (*ChartAggregation, error) {
+	channel = strings.TrimSpace(channel)
 	if bucketMinutes < 1 {
 		bucketMinutes = 5
 	}
-	channelClause := ""
-	if channel != "" {
-		channelClause = " AND channel = $4"
+	if db.isSQLite() {
+		return db.getChartAggregationSQLite(ctx, start, end, bucketMinutes, channel, dim)
 	}
+	where, timelineArgs := usageStatsFilterWhere(usageChartWhere, []interface{}{start, end, bucketMinutes}, channel, dim)
 	result := &ChartAggregation{}
 
 	// One GROUPING SETS query produces both the timeline and model ranking. The
@@ -6132,10 +6158,8 @@ func (db *DB) GetChartAggregation(ctx context.Context, start, end time.Time, buc
 			COALESCE(NULLIF(effective_model, ''), NULLIF(model, ''), 'unknown') AS model_name,
 			duration_ms, first_token_ms, input_tokens, output_tokens, reasoning_tokens, cached_tokens, status_code,
 			user_billed, account_billed
-		FROM usage_logs
-		WHERE created_at >= $1 AND created_at < $2
-		  AND status_code <> 499
-		  AND TRIM(COALESCE(internal_reason, '')) = ''` + channelClause + `
+		FROM usage_logs u
+		WHERE ` + where + `
 	)
 	SELECT
 		CASE WHEN GROUPING(bucket) = 0 THEN 'timeline' ELSE 'model' END AS row_kind,
@@ -6158,10 +6182,6 @@ func (db *DB) GetChartAggregation(ctx context.Context, start, end time.Time, buc
 	GROUP BY GROUPING SETS ((bucket), (model_name))
 	ORDER BY GROUPING(bucket), bucket, requests DESC, row_key`
 
-	timelineArgs := []interface{}{start, end, bucketMinutes}
-	if channel != "" {
-		timelineArgs = append(timelineArgs, channel)
-	}
 	rows, err := db.conn.QueryContext(ctx, timelineQuery, timelineArgs...)
 	if err != nil {
 		return nil, err
@@ -6569,7 +6589,7 @@ func (f UsageLogFilter) DimensionKey() string {
 		if value != "" {
 			b.WriteString(name)
 			b.WriteByte('=')
-			b.WriteString(value)
+			b.WriteString(strconv.Quote(value))
 			b.WriteByte(';')
 		}
 	}
