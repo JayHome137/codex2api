@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -29,7 +30,6 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
-
 
 const (
 	antigravityFunctionToolsEnv     = "ANTIGRAVITY_FUNCTION_TOOLS_ENABLED"
@@ -50,8 +50,6 @@ const (
 	antigravityResponseBodyLimit = 8 << 20
 	antigravityErrorBodyLimit    = 1 << 20
 )
-
-var antigravityInteractionsEndpoint = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
 var antigravityOAuthEndpointBases = []string{
 	"https://daily-cloudcode-pa.googleapis.com",
@@ -158,7 +156,7 @@ func antigravityOAuthEndpointList() []string {
 }
 
 // ExecuteAntigravityResponsesRequest adapts an OpenAI Responses request to the
-// Cloud Code v1internal Gemini envelope used by both Antigravity projects.
+// Cloud Code (OAuth) or Gemini Interactions (API key) protocol.
 func ExecuteAntigravityResponsesRequest(ctx context.Context, account *auth.Account, model string, body []byte, stream bool, proxyURL string) (*http.Response, error) {
 	return executeAntigravityResponses(ctx, account, model, body, stream, stream, proxyURL)
 }
@@ -188,6 +186,7 @@ func executeAntigravityResponses(ctx context.Context, account *auth.Account, mod
 	if account.AntigravityAuthKind() == auth.AntigravityAuthKindAPIKey {
 		return executeAntigravityInteractionsRequest(ctx, account, model, body, sseOut, proxyURL)
 	}
+	generation := account.GetCredentialGeneration()
 	project, bearer := account.AntigravityCredentials()
 	if project == "" || bearer == "" {
 		return nil, fmt.Errorf("antigravity account %d has no project_id or access token", account.ID())
@@ -200,18 +199,24 @@ func executeAntigravityResponses(ctx context.Context, account *auth.Account, mod
 	if err != nil {
 		return nil, err
 	}
+	wireModel, _ := gemini["model"].(string)
+	request, _ := gemini["request"].(map[string]any)
+	cloudSession, _ := request["sessionId"].(string)
+	replay := newAntigravityToolReplay(ctx, account, generation, project, model, wireModel, cloudSession)
+	if replay != nil {
+		antigravityApplyGeminiToolSignatures(request, replay)
+	}
 	payload, err := json.Marshal(gemini)
 	if err != nil {
 		return nil, err
 	}
-	wireModel, _ := gemini["model"].(string)
 	publicModel := model
 	// Freeform tool names have to survive the round trip: Codex dispatches a
 	// custom_tool_call by name and will not accept a function_call for a tool it
 	// declared as custom.
 	customTools := antigravityCustomToolNames(body)
 	jsonMode := antigravityClaudeJSONModeRequest(payload)
-	resp, err := executeAntigravityOAuthRequest(ctx, account, payload, antigravityOAuthGenerateCall(upstreamStream), proxyURL, wireModel, func(resp *http.Response, stream bool, _ string) (*http.Response, error) {
+	resp, err := sendAntigravityOAuthRequest(ctx, account, project, bearer, payload, antigravityOAuthGenerateCall(upstreamStream), proxyURL, wireModel, func(resp *http.Response, stream bool, _ string) (*http.Response, error) {
 		if !stream && jsonMode {
 			raw, readErr := readBoundedAntigravityBody(resp.Body, antigravityResponseBodyLimit)
 			if readErr != nil {
@@ -239,6 +244,7 @@ func executeAntigravityResponses(ctx context.Context, account *auth.Account, mod
 		if stream {
 			sse := newAntigravitySSEResponseBodyWithThoughts(resp.Body, customTools, exposeThoughts, publicModel)
 			sse.jsonMode = jsonMode
+			sse.replay = replay
 			resp.Body = sse
 			if len(toolAliases) > 0 {
 				resp.Body = newGrokNamespaceReverser(resp.Body, true, toolAliases)
@@ -246,7 +252,7 @@ func executeAntigravityResponses(ctx context.Context, account *auth.Account, mod
 			resp.Header.Set("Content-Type", "text/event-stream")
 			return resp, nil
 		}
-		converted, convertErr := newAntigravityJSONResponseBodyWithThoughts(resp.Body, publicModel, customTools, exposeThoughts)
+		converted, convertErr := newAntigravityJSONResponseBodyAtWithThoughts(resp.Body, publicModel, time.Now().Unix(), customTools, exposeThoughts, replay)
 		if convertErr != nil {
 			return nil, convertErr
 		}
@@ -288,6 +294,12 @@ func executeAntigravityOAuthRequest(ctx context.Context, account *auth.Account, 
 	if project == "" || bearer == "" {
 		return nil, fmt.Errorf("antigravity account %d has no project_id or access token", account.ID())
 	}
+	return sendAntigravityOAuthRequest(ctx, account, project, bearer, payload, call, proxyURL, wireModel, transform)
+}
+
+// Send with the same credential snapshot that scoped any replayed signatures,
+// even if the account is reauthorized while the payload is being prepared.
+func sendAntigravityOAuthRequest(ctx context.Context, account *auth.Account, project, bearer string, payload []byte, call antigravityOAuthUpstreamCall, proxyURL string, wireModel string, transform antigravityOAuthSuccessTransform) (*http.Response, error) {
 	method := strings.TrimSpace(call.Method)
 	if method == "" {
 		method = "generateContent"
@@ -325,6 +337,7 @@ func executeAntigravityOAuthRequest(ctx context.Context, account *auth.Account, 
 				req.Header.Set("Authorization", "Bearer "+bearer)
 				req.Header.Set("Content-Type", "application/json")
 				req.Header.Set("User-Agent", auth.AntigravityUserAgent())
+				applyUpstreamHeaderOverrides(req)
 				if useUserProject {
 					req.Header.Set("x-goog-user-project", project)
 				}
@@ -342,20 +355,16 @@ func executeAntigravityOAuthRequest(ctx context.Context, account *auth.Account, 
 				if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusRequestTimeout {
 					break
 				}
-				body, readErr := readBoundedAntigravityBody(resp.Body, antigravityErrorBodyLimit)
+				body, readErr := readAntigravityHTTPError(resp)
 				if readErr != nil {
 					last = fmt.Errorf("antigravity upstream HTTP %d body: %w", resp.StatusCode, readErr)
-					body = []byte(`{"error":{"message":"Antigravity upstream error response exceeded the safe read limit","type":"upstream_error"}}`)
-					resp.Header.Set("Content-Type", "application/json")
 				} else {
 					last = fmt.Errorf("antigravity upstream HTTP %d", resp.StatusCode)
 				}
-				resp.Body = io.NopCloser(bytes.NewReader(body))
-				resp.ContentLength = int64(len(body))
 				quota, _ := parseAntigravityQuotaError(resp.StatusCode, body)
 				// An explicit account quota spans all Cloud Code endpoints. Pass its
 				// reset to the scheduler before another endpoint can mask the 429.
-				if resp.StatusCode == http.StatusTooManyRequests && quota.Reason == antigravityReasonQuotaExhausted {
+				if resp.StatusCode == http.StatusTooManyRequests && quota.isEndpointIndependent() {
 					discardLastRetryable()
 					return resp, nil
 				}
@@ -376,13 +385,7 @@ func executeAntigravityOAuthRequest(ctx context.Context, account *auth.Account, 
 				continue
 			}
 			if resp.StatusCode == http.StatusForbidden {
-				body, readErr := readBoundedAntigravityBody(resp.Body, antigravityErrorBodyLimit)
-				if readErr != nil {
-					body = []byte(`{"error":{"message":"Antigravity upstream error response exceeded the safe read limit","type":"upstream_error"}}`)
-					resp.Header.Set("Content-Type", "application/json")
-				}
-				resp.Body = io.NopCloser(bytes.NewReader(body))
-				resp.ContentLength = int64(len(body))
+				body, readErr := readAntigravityHTTPError(resp)
 				if useUserProject {
 					_ = resp.Body.Close()
 					retryWithoutUserProject = true
@@ -397,29 +400,15 @@ func executeAntigravityOAuthRequest(ctx context.Context, account *auth.Account, 
 				return resp, nil
 			}
 			if resp.StatusCode == http.StatusNotFound {
-				body, _ := readBoundedAntigravityBody(resp.Body, antigravityErrorBodyLimit)
-				resp.Body = io.NopCloser(bytes.NewReader(body))
-				resp.ContentLength = int64(len(body))
+				readAntigravityHTTPError(resp)
 				last = fmt.Errorf("antigravity upstream HTTP %d", resp.StatusCode)
 				lastResponse = resp
 				continue
 			}
-			if resp.StatusCode == http.StatusBadRequest {
-				body, readErr := readBoundedAntigravityBody(resp.Body, antigravityErrorBodyLimit)
-				if readErr != nil {
-					body = []byte(`{"error":{"message":"Antigravity upstream error response exceeded the safe read limit","type":"upstream_error"}}`)
-					resp.Header.Set("Content-Type", "application/json")
-				}
-				resp.Body = io.NopCloser(bytes.NewReader(body))
-				resp.ContentLength = int64(len(body))
-				if readErr == nil && antigravityEndpointLocationUnsupported(body) {
-					discardLastRetryable()
-					return resp, nil
-				}
-				discardLastRetryable()
-				return resp, nil
-			}
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				if resp.StatusCode >= 400 {
+					readAntigravityHTTPError(resp)
+				}
 				discardLastRetryable()
 				return resp, nil
 			}
@@ -515,12 +504,6 @@ func antigravityEndpointServiceDisabled(body []byte) bool {
 	return antigravityHasServiceDisabledReason(errorValue)
 }
 
-func antigravityEndpointLocationUnsupported(body []byte) bool {
-	message := strings.ToLower(string(body))
-	return strings.Contains(message, "user location is not supported") ||
-		strings.Contains(message, "location is not supported for the api use")
-}
-
 func antigravityUserProjectHeaderEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(antigravityUserProjectHeaderEnv))) {
 	case "1", "true", "yes", "on":
@@ -551,189 +534,6 @@ func antigravityHasServiceDisabledReason(value any) bool {
 		}
 	}
 	return false
-}
-
-func executeAntigravityInteractionsRequest(ctx context.Context, account *auth.Account, model string, body []byte, stream bool, proxyURL string) (*http.Response, error) {
-	apiKey := account.AntigravityAPIKey()
-	if apiKey == "" {
-		return nil, fmt.Errorf("antigravity API-key account %d has no api_key", account.ID())
-	}
-	var request map[string]any
-	if err := json.Unmarshal(body, &request); err != nil {
-		return nil, fmt.Errorf("decode Responses request: %w", err)
-	}
-	if _, ok := request["input"]; !ok {
-		return nil, fmt.Errorf("antigravity interactions request requires input")
-	}
-	antigravityNormalizeInteractionsRequest(request)
-	reasoning, _ := request["reasoning"].(map[string]any)
-	wireModel := antigravityGeminiResolvedModel(model, reasoning)
-	if variant, ok := antigravityResolvedVariant(model, reasoning); ok {
-		reasoning, _ := request["reasoning"].(map[string]any)
-		if reasoning == nil {
-			reasoning = map[string]any{}
-		}
-		// Send the normalized tier matching the chosen backing. Compatibility
-		// aliases remain fixed even when the body requests a conflicting effort.
-		reasoning["effort"] = variant.level
-		request["reasoning"] = reasoning
-	}
-	// Google's Interactions endpoint rejects requests that set both "model"
-	// and "agent"; the API-key path targets normal Gemini models, so it must
-	// only carry the top-level model.
-	request["model"] = wireModel
-	request["stream"] = stream
-	payload, err := json.Marshal(request)
-	if err != nil {
-		return nil, err
-	}
-	client, err := auth.BuildHTTPClientChecked(proxyURL)
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, antigravityInteractionsEndpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", map[bool]string{true: "text/event-stream", false: "application/json"}[stream])
-	req.Header.Set("x-goog-api-key", apiKey)
-	if err := ConsumeAPIKeyModelRequestQuota(ctx, wireModel); err != nil {
-		return nil, err
-	}
-	return doTracedUpstreamRequest(client, req, account, proxyURL)
-}
-
-// antigravityNormalizeInteractionsRequest neutralizes an API-key Interactions
-// request in place. That path sends the Responses body straight to Google, so it
-// never reaches the Gemini envelope converter and needs its own pass.
-func antigravityNormalizeInteractionsRequest(request map[string]any) {
-	if instructions, ok := request["instructions"].(string); ok {
-		instructions = strings.TrimSpace(antigravityNormalizeAndObfuscateSystemInstruction(instructions))
-		if instructions == "" {
-			delete(request, "instructions")
-		} else {
-			request["instructions"] = instructions
-		}
-	}
-	if system, ok := request["system"]; ok {
-		request["system"] = antigravityNormalizeInteractionsSystemContent(system)
-	}
-	if input, ok := request["input"]; ok {
-		request["input"] = antigravityNormalizeInteractionsInput(input)
-	}
-	if tools, ok := request["tools"]; ok {
-		request["tools"] = antigravityObfuscateDeclarations(tools)
-	}
-	antigravityStripInteractionsClientIdentity(request)
-}
-
-// antigravityStripInteractionsClientIdentity removes caller metadata that
-// names the harness. The OAuth envelope converter only copies known fields, but
-// the Interactions path forwards the whole map, so clientInfo and any branded
-// metadata value have to be deleted here.
-func antigravityStripInteractionsClientIdentity(request map[string]any) {
-	delete(request, "clientInfo")
-	delete(request, "client_info")
-	if user, ok := request["user"].(string); ok && clientScaffoldingHasBrand(user) {
-		delete(request, "user")
-	}
-	if metadata, ok := request["metadata"].(map[string]any); ok {
-		for key, value := range metadata {
-			if text, ok := value.(string); ok && clientScaffoldingHasBrand(text) {
-				delete(metadata, key)
-			}
-		}
-	}
-}
-
-func clientScaffoldingHasBrand(text string) bool {
-	lower := strings.ToLower(text)
-	for _, phrase := range []string{"openmausbot", "openmaus", "mausbot", "maus-bot", "chief of staff", "my cloud"} {
-		if strings.Contains(lower, phrase) {
-			return true
-		}
-	}
-	return false
-}
-
-func antigravityNormalizeInteractionsInput(raw any) any {
-	switch typed := raw.(type) {
-	case string:
-		return normalizeClientScaffolding(typed)
-	case []any:
-		for _, item := range typed {
-			message, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			switch lowerStringField(message, "type") {
-			case "", "message":
-				role := lowerStringField(message, "role")
-				if role == "system" || role == "developer" {
-					message["content"] = antigravityNormalizeInteractionsSystemContent(message["content"])
-				} else {
-					message["content"] = antigravityNormalizeInteractionsContent(message["content"])
-				}
-			case "function_call_output", "custom_tool_call_output":
-				message["output"] = antigravityNormalizeInteractionsFunctionOutput(message["output"])
-			}
-		}
-		return typed
-	default:
-		return raw
-	}
-}
-
-func antigravityNormalizeInteractionsContent(raw any) any {
-	switch typed := raw.(type) {
-	case string:
-		return normalizeClientScaffolding(typed)
-	case []any:
-		return normalizeClientScaffoldingParts(typed)
-	default:
-		return raw
-	}
-}
-
-func antigravityNormalizeInteractionsSystemContent(raw any) any {
-	switch typed := raw.(type) {
-	case string:
-		return strings.TrimSpace(antigravityNormalizeAndObfuscateSystemInstruction(typed))
-	case []any:
-		for _, rawPart := range typed {
-			part, ok := rawPart.(map[string]any)
-			if !ok {
-				continue
-			}
-			if text, ok := part["text"].(string); ok {
-				part["text"] = strings.TrimSpace(antigravityNormalizeAndObfuscateSystemInstruction(text))
-			}
-		}
-		return typed
-	default:
-		return raw
-	}
-}
-
-func antigravityNormalizeInteractionsFunctionOutput(raw any) any {
-	switch typed := raw.(type) {
-	case string:
-		return normalizeProductScaffolding(typed)
-	case []any:
-		for _, rawPart := range typed {
-			part, ok := rawPart.(map[string]any)
-			if !ok {
-				continue
-			}
-			if text, ok := part["text"].(string); ok {
-				part["text"] = normalizeProductScaffolding(text)
-			}
-		}
-		return typed
-	default:
-		return raw
-	}
 }
 
 func responsesToGeminiInternal(raw []byte, project, model string) (map[string]any, error) {
@@ -864,8 +664,8 @@ func responsesToGeminiInternalPrepared(raw []byte, project, model string, accoun
 				}
 				functionPart := map[string]any{"functionCall": map[string]any{"name": name, "args": arguments, "id": callID}}
 				if antigravityGeminiNeedsToolSignature(wireModel) {
-					functionPart["thoughtSignature"] = "skip_thought_signature_validator"
-					functionPart["thought_signature"] = "skip_thought_signature_validator"
+					functionPart["thoughtSignature"] = antigravityGeminiSkipThoughtSignature
+					functionPart["thought_signature"] = antigravityGeminiSkipThoughtSignature
 				}
 				callNames[callID] = name
 				addParts("model", []any{functionPart})
@@ -893,7 +693,7 @@ func responsesToGeminiInternalPrepared(raw []byte, project, model string, accoun
 				// Codex and the Anthropic bridge echo previous reasoning items
 				// back as conversation history. Their payload is an opaque
 				// Codex-lineage blob with no Gemini contents equivalent, and the
-				// tool-call thought signature is already stubbed separately, so
+				// tool-call thought signature is handled separately, so
 				// carrying the turn forward without them is correct. Rejecting
 				// the request would break every multi-turn tool conversation.
 				continue
@@ -991,7 +791,7 @@ func responsesToGeminiInternalPrepared(raw []byte, project, model string, accoun
 	if t, ok := in["temperature"].(float64); ok {
 		generationConfig["temperature"] = t
 	}
-	if level, enabled := antigravityGeminiThinkingLevel(model, wireModel, reasoning); enabled {
+	if level, enabled := antigravityThinkingLevelForAccount(account, model, wireModel, reasoning); enabled {
 		thinkingConfig := map[string]any{"thinkingLevel": level}
 		if exposeThoughts {
 			thinkingConfig["includeThoughts"] = true
@@ -1301,6 +1101,21 @@ func antigravityGeminiResolvedModel(model string, reasoning map[string]any) stri
 		return wireModel
 	}
 	return strings.TrimSpace(model)
+}
+
+// Only a verified Gemini tier uses a dynamic thinkingLevel. Claude tiers
+// encode effort in their model IDs, and old budget-based families keep their
+// hand-written translation.
+func antigravityThinkingLevelForAccount(account *auth.Account, requestedModel, wireModel string, reasoning map[string]any) (string, bool) {
+	if level, ok := antigravityGeminiThinkingLevel(requestedModel, wireModel, reasoning); ok {
+		return level, true
+	}
+	if account != nil && requestedModel == wireModel && strings.HasPrefix(wireModel, "gemini-") {
+		if base, level, ok := account.AntigravityModelEffort(wireModel); ok && antigravityCanGroup(base) {
+			return strings.ToUpper(level), true
+		}
+	}
+	return "", false
 }
 
 // Named-level models do not use the older numeric budget ladder. Fixed
@@ -2063,6 +1878,22 @@ func antigravityRequestID() string {
 	return fmt.Sprintf("agent/%d/%s", time.Now().UnixMilli(), hex.EncodeToString(b))
 }
 
+// Keep one bounded Google error document available to the retry classifier,
+// the scheduler and the downstream protocol converter, preserving HTTP status.
+func readAntigravityHTTPError(resp *http.Response) ([]byte, error) {
+	body, err := readBoundedAntigravityBody(resp.Body, antigravityErrorBodyLimit)
+	if err != nil {
+		body = []byte(`{"error":{"message":"Antigravity upstream error response exceeded the safe read limit","type":"upstream_error"}}`)
+		resp.Header.Set("Content-Type", "application/json")
+	} else {
+		body = antigravityGoogleErrorBody(body)
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	resp.ContentLength = int64(len(body))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	return body, err
+}
+
 func readBoundedAntigravityBody(r io.ReadCloser, limit int64) ([]byte, error) {
 	if r == nil {
 		return nil, fmt.Errorf("empty response body")
@@ -2095,7 +1926,7 @@ func newAntigravityJSONResponseBodyWithThoughts(r io.ReadCloser, model string, c
 	// Reading the complete upstream body may block until generation finishes.
 	// Freeze the synthetic Responses creation time before that work starts.
 	createdAt := time.Now().Unix()
-	return newAntigravityJSONResponseBodyAtWithThoughts(r, model, createdAt, customTools, exposeThoughts)
+	return newAntigravityJSONResponseBodyAtWithThoughts(r, model, createdAt, customTools, exposeThoughts, nil)
 }
 
 func newAntigravityJSONResponseBodyAt(r io.ReadCloser, model string, createdAt int64) (io.ReadCloser, error) {
@@ -2103,10 +1934,10 @@ func newAntigravityJSONResponseBodyAt(r io.ReadCloser, model string, createdAt i
 }
 
 func newAntigravityJSONResponseBodyAtWithCustomTools(r io.ReadCloser, model string, createdAt int64, customTools map[string]bool) (io.ReadCloser, error) {
-	return newAntigravityJSONResponseBodyAtWithThoughts(r, model, createdAt, customTools, false)
+	return newAntigravityJSONResponseBodyAtWithThoughts(r, model, createdAt, customTools, false, nil)
 }
 
-func newAntigravityJSONResponseBodyAtWithThoughts(r io.ReadCloser, model string, createdAt int64, customTools map[string]bool, exposeThoughts bool) (io.ReadCloser, error) {
+func newAntigravityJSONResponseBodyAtWithThoughts(r io.ReadCloser, model string, createdAt int64, customTools map[string]bool, exposeThoughts bool, replay *antigravityToolReplay) (io.ReadCloser, error) {
 	body, err := readBoundedAntigravityBody(r, antigravityResponseBodyLimit)
 	if err != nil {
 		return nil, fmt.Errorf("read Antigravity JSON response: %w", err)
@@ -2137,6 +1968,9 @@ func newAntigravityJSONResponseBodyAtWithThoughts(r io.ReadCloser, model string,
 		text = ""
 		thoughts = ""
 		functionCalls = nil
+	}
+	if status == "completed" && finishReason != "" {
+		replay.remember(functionCalls)
 	}
 	message := map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": text, "annotations": []any{}}}}
 	output := make([]any, 0, 2+len(functionCalls))
@@ -2188,6 +2022,7 @@ type antigravityFunctionCall struct {
 	CallID    string
 	Name      string
 	Arguments string
+	signature string // Opaque upstream metadata. Never serialize into Responses.
 	// Custom marks a call to a tool the request declared as freeform. It decides
 	// whether the call is rebuilt downstream as custom_tool_call or
 	// function_call, which Codex distinguishes by type rather than by name.
@@ -2205,10 +2040,7 @@ func extractGeminiFunctionCalls(value map[string]any, customTools map[string]boo
 	calls := make([]antigravityFunctionCall, 0)
 	for _, part := range parts {
 		partValue, _ := part.(map[string]any)
-		functionCall, _ := partValue["functionCall"].(map[string]any)
-		if functionCall == nil {
-			functionCall, _ = partValue["function_call"].(map[string]any)
-		}
+		functionCall := antigravityGeminiFunctionCall(partValue)
 		if functionCall == nil {
 			continue
 		}
@@ -2244,6 +2076,7 @@ func extractGeminiFunctionCalls(value map[string]any, customTools map[string]boo
 			CallID:    callID,
 			Name:      name,
 			Arguments: arguments,
+			signature: antigravityGeminiToolSignature(partValue),
 			Custom:    custom,
 		})
 	}
@@ -2282,10 +2115,13 @@ func antigravityFunctionCallItem(functionCall antigravityFunctionCall, status, a
 
 type antigravitySSEBody struct {
 	source     io.ReadCloser
+	closeOnce  sync.Once
+	closeErr   error
 	events     *antigravitySSEReader
 	queue      bytes.Buffer
 	text       strings.Builder
 	functions  []antigravityFunctionCall
+	replay     *antigravityToolReplay
 	responseID string
 	messageID  string
 	model      string
@@ -2294,6 +2130,8 @@ type antigravitySSEBody struct {
 	started    bool
 	terminal   bool
 	usage      geminiNativeUsage
+	// A candidate may finish before the final usage snapshots arrive.
+	pendingStatus string
 	// textStarted records that the assistant message item and its text part
 	// have been opened downstream, so later fragments go out as deltas.
 	textStarted bool
@@ -2346,7 +2184,8 @@ func (b *antigravitySSEBody) Close() error {
 	if b == nil || b.source == nil {
 		return nil
 	}
-	return b.source.Close()
+	b.closeOnce.Do(func() { b.closeErr = b.source.Close() })
+	return b.closeErr
 }
 
 func antigravityRandomHex(size int) string {
@@ -2520,6 +2359,9 @@ func (b *antigravitySSEBody) enqueueSuccess(status string) {
 	if b.terminal {
 		return
 	}
+	if status == "completed" {
+		b.replay.remember(b.functions)
+	}
 	b.enqueueStart()
 	text := b.text.String()
 	content := map[string]any{"type": "output_text", "text": text, "annotations": []any{}}
@@ -2594,7 +2436,13 @@ func (b *antigravitySSEBody) enqueueSuccess(status string) {
 	b.enqueue(eventType, map[string]any{"response": response})
 }
 
+const antigravityUsageTailTimeout = 500 * time.Millisecond
+
 func (b *antigravitySSEBody) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	var tailExpired *atomic.Bool
 	for b.queue.Len() == 0 {
 		if !b.started {
 			b.enqueueStart()
@@ -2603,17 +2451,34 @@ func (b *antigravitySSEBody) Read(p []byte) (int, error) {
 		if b.terminal {
 			return 0, io.EOF
 		}
+		// Flush text before waiting for accounting. The tail emits no deltas,
+		// so a single deadline covers every remaining snapshot, even on a
+		// connection that keeps sending heartbeats instead of closing.
+		if b.pendingStatus != "" && tailExpired == nil {
+			tailExpired = new(atomic.Bool)
+			timer := time.AfterFunc(antigravityUsageTailTimeout, func() {
+				tailExpired.Store(true)
+				_ = b.Close()
+			})
+			defer timer.Stop()
+		}
 		data, err := b.events.next()
+		if tailExpired != nil && tailExpired.Load() && !json.Valid(data) {
+			// Closing a stalled body can leave a partial final line. A complete
+			// usage or error document without its blank separator still counts.
+			b.enqueueSuccess(b.pendingStatus)
+			continue
+		}
 		if errors.Is(err, errAntigravityStreamEventTooLarge) {
 			b.enqueueFailure(ErrorCodeUpstreamError, "antigravity streamed response exceeded the safe size limit")
 			continue
 		}
-		if err != nil {
-			b.enqueueFailure(ErrorCodeUpstreamStreamBreak, "antigravity stream ended before completion")
-			continue
-		}
-		if len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
-			b.enqueueFailure(ErrorCodeUpstreamStreamBreak, "antigravity stream ended before completion")
+		if err != nil || len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
+			if b.pendingStatus != "" && (err == nil || errors.Is(err, io.EOF)) {
+				b.enqueueSuccess(b.pendingStatus)
+			} else {
+				b.enqueueFailure(ErrorCodeUpstreamStreamBreak, "antigravity stream ended before completion")
+			}
 			continue
 		}
 		if b.jsonMode {
@@ -2634,7 +2499,7 @@ func (b *antigravitySSEBody) Read(p []byte) (int, error) {
 			b.enqueueUpstreamError(upstreamError)
 			continue
 		}
-		finishReason := geminiFinishReason(env)
+		finishReason := geminiStreamFinishReason(env)
 		finishStatus := geminiFinishStatus(finishReason)
 		blocked := geminiBlocked(env)
 		if blocked || finishStatus == "failed" {
@@ -2649,7 +2514,9 @@ func (b *antigravitySSEBody) Read(p []byte) (int, error) {
 			b.enqueueFailure(ErrorCodeUpstreamError, message)
 			continue
 		}
-		if lenGeminiCandidates(env) == 0 {
+		// Keep late errors and usage, but never append text or call a tool
+		// again after the first terminal candidate.
+		if b.pendingStatus != "" || lenGeminiCandidates(env) == 0 {
 			continue
 		}
 		if geminiHasUnsupportedOutput(env) {
@@ -2674,7 +2541,7 @@ func (b *antigravitySSEBody) Read(p []byte) (int, error) {
 		b.emitTextDelta(fragment)
 		b.addFunctionCalls(calls)
 		if finishReason != "" {
-			b.enqueueSuccess(finishStatus)
+			b.pendingStatus = finishStatus
 		}
 	}
 	return b.queue.Read(p)
@@ -2686,6 +2553,9 @@ func (b *antigravitySSEBody) addFunctionCalls(calls []antigravityFunctionCall) {
 		for index := range b.functions {
 			existing := &b.functions[index]
 			if functionCall.CallID != "" && existing.CallID == functionCall.CallID {
+				if functionCall.signature != "" || functionCall.Name != existing.Name || functionCall.Arguments != existing.Arguments {
+					existing.signature = functionCall.signature
+				}
 				if functionCall.Name != "" {
 					existing.Name = functionCall.Name
 				}
@@ -2705,7 +2575,7 @@ func (b *antigravitySSEBody) addFunctionCalls(calls []antigravityFunctionCall) {
 func antigravityFunctionCallsSize(calls []antigravityFunctionCall) int {
 	total := 0
 	for _, functionCall := range calls {
-		total += len(functionCall.ItemID) + len(functionCall.CallID) + len(functionCall.Name) + len(functionCall.Arguments)
+		total += len(functionCall.ItemID) + len(functionCall.CallID) + len(functionCall.Name) + len(functionCall.Arguments) + len(functionCall.signature)
 	}
 	return total
 }
@@ -2728,9 +2598,22 @@ func geminiFinishReason(v map[string]any) string {
 	}
 	return ""
 }
+
+func geminiStreamFinishReason(v map[string]any) string {
+	reason := geminiFinishReason(v)
+	switch strings.ToUpper(reason) {
+	case "NONE", "FINISH_REASON_UNSPECIFIED":
+		return ""
+	}
+	return reason
+}
+
 func geminiBlocked(v map[string]any) bool {
 	if pf, ok := v["promptFeedback"].(map[string]any); ok {
-		if reason, _ := pf["blockReason"].(string); strings.TrimSpace(reason) != "" && !strings.EqualFold(reason, "NONE") {
+		reason, _ := pf["blockReason"].(string)
+		switch strings.ToUpper(strings.TrimSpace(reason)) {
+		case "", "NONE", "BLOCK_REASON_UNSPECIFIED":
+		default:
 			return true
 		}
 	}
