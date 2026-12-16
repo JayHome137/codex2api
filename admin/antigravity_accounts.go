@@ -112,6 +112,23 @@ func antigravityModelsForPersistence(models []string) []string {
 	return auth.NormalizeAccountModels(resolved)
 }
 
+// Never turn an explicit, unusable list into the empty-list default.
+func googleInteractionsDeclaredModels(models []string) ([]string, error) {
+	for _, model := range models {
+		if len(proxy.GoogleInteractionsModelIDs([]string{model})) == 0 {
+			return nil, errors.New("Google Interactions only supports public Gemini text models")
+		}
+	}
+	return proxy.GoogleInteractionsModelIDs(models), nil
+}
+
+func googleInteractionsAdminModels(models []string) []string {
+	if len(models) == 0 {
+		models = auth.AntigravityAPIKeyDefaultModelIDs()
+	}
+	return proxy.GoogleInteractionsPublicModelIDs(models)
+}
+
 func antigravityPublishedModels(rawModels []string) []string {
 	return proxy.AntigravityAdminModelIDs(auth.NormalizeAccountModels(rawModels))
 }
@@ -153,14 +170,15 @@ func antigravityPublishedModelForObservation(model string, publishedModels []str
 func antigravityPublishedQuota(raw auth.AntigravityQuotaSnapshot) auth.AntigravityQuotaSnapshot {
 	projected := raw
 	projected.CatalogModelIDs = antigravityPublishedModels(auth.AntigravityDiscoveredModels(raw))
+	projected.CatalogModels = nil
 	projected.InternalModelIDs = nil
 	projected.Models = []auth.AntigravityModelQuota{}
 	// Forwarding rules are provider-wire implementation details and are not an
 	// admin-facing model contract.
 	projected.ModelForwardingRules = nil
 
-	rawModels := make([]string, 0, len(raw.Models))
 	byWireID := make(map[string]auth.AntigravityModelQuota, len(raw.Models))
+	details := make(map[string]auth.AntigravityCatalogModel, len(raw.CatalogModels))
 	internal := make(map[string]bool, len(raw.InternalModelIDs))
 	for _, model := range raw.InternalModelIDs {
 		internal[strings.ToLower(strings.TrimSpace(model))] = true
@@ -170,12 +188,17 @@ func antigravityPublishedQuota(raw auth.AntigravityQuotaSnapshot) auth.Antigravi
 		if wireID == "" || internal[wireID] {
 			continue
 		}
-		rawModels = append(rawModels, wireID)
 		if _, exists := byWireID[wireID]; !exists {
 			byWireID[wireID] = model
 		}
 	}
-	for _, publicID := range antigravityPublishedModels(rawModels) {
+	for _, model := range raw.CatalogModels {
+		wireID := strings.ToLower(strings.TrimSpace(model.ModelID))
+		if wireID != "" && !internal[wireID] {
+			details[wireID] = model
+		}
+	}
+	for _, publicID := range projected.CatalogModelIDs {
 		// Prefer the logical model's default effort backing so the quota shown in
 		// the account UI matches an effort-less request. If that backing was not
 		// returned by the provider, fall back to any available backing for the
@@ -189,40 +212,50 @@ func antigravityPublishedQuota(raw auth.AntigravityQuotaSnapshot) auth.Antigravi
 		if len(wireIDs) == 0 {
 			wireIDs = []string{publicID}
 		}
-		var (
-			model auth.AntigravityModelQuota
-			found bool
-		)
+		// Project capability hints separately: quota may arrive later, or
+		// never. A shared backing's label/level can describe the wrong tier.
 		for _, wireID := range wireIDs {
-			model, found = byWireID[strings.ToLower(strings.TrimSpace(wireID))]
-			if found {
+			if info, ok := details[strings.ToLower(wireID)]; ok {
+				if !strings.EqualFold(info.ModelID, publicID) {
+					info.DisplayName = publicID
+					info.ThinkingLevel = ""
+				}
+				info.ModelID = publicID
+				info.GroupDeclared = false
+				projected.CatalogModels = append(projected.CatalogModels, info)
 				break
 			}
 		}
-		if !found {
-			continue
+		for _, wireID := range wireIDs {
+			if model, ok := byWireID[strings.ToLower(wireID)]; ok {
+				model.ModelID = publicID
+				model.DisplayName = publicID
+				projected.Models = append(projected.Models, model)
+				break
+			}
 		}
-		model.ModelID = publicID
-		model.DisplayName = publicID
-		projected.Models = append(projected.Models, model)
 	}
 	return projected
 }
 
-func antigravityPublishedQuotaJSON(raw string) json.RawMessage {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil
-	}
+func antigravityQuotaFromRow(row *database.AccountRow) *auth.AntigravityQuotaSnapshot {
+	raw := strings.TrimSpace(row.GetCredential("antigravity_quota"))
 	var quota auth.AntigravityQuotaSnapshot
-	if json.Unmarshal([]byte(raw), &quota) != nil {
+	if raw == "" || json.Unmarshal([]byte(raw), &quota) != nil {
 		return nil
 	}
-	encoded, err := json.Marshal(antigravityPublishedQuota(quota))
-	if err != nil {
-		return nil
+	return &quota
+}
+
+// A previously persisted account list can still name a model Google now
+// marks internal. Apply that exclusion without granting any additional IDs.
+func antigravityVisibleModels(models []string, quota *auth.AntigravityQuotaSnapshot) []string {
+	if quota == nil || len(quota.InternalModelIDs) == 0 {
+		return models
 	}
-	return json.RawMessage(encoded)
+	return auth.AntigravityDiscoveredModels(auth.AntigravityQuotaSnapshot{
+		CatalogModelIDs: models, InternalModelIDs: quota.InternalModelIDs,
+	})
 }
 
 type antigravityImportItem struct {
@@ -339,6 +372,8 @@ func prepareAntigravityImport(parsed parsedAntigravityCredential, defaultProxyUR
 			return prepared
 		}
 	}
+	// Portable backups preserve the original declarations, including old
+	// aliases. Dispatch filters them without granting defaults on a mismatch.
 	prepared.ModelMapping, err = normalizeAccountModelMapping(document.ModelMapping)
 	if err != nil {
 		prepared.ValidationError = err.Error()
@@ -681,7 +716,11 @@ func (h *Handler) addAntigravityAPIKeyAccount(c *gin.Context, ctx context.Contex
 			return
 		}
 	}
-	models := antigravityModelsForPersistence(requestedModels)
+	models, err := googleInteractionsDeclaredModels(requestedModels)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	mapping, err := normalizeAccountModelMapping(req.ModelMapping)
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err.Error())
@@ -747,6 +786,15 @@ func (h *Handler) FetchAntigravityModels(c *gin.Context) {
 			return
 		}
 	}
+	if strings.EqualFold(strings.TrimSpace(req.AuthKind), auth.AntigravityAuthKindAPIKey) || strings.TrimSpace(req.APIKey) != "" {
+		models, err := googleInteractionsDeclaredModels(requestedModels)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"models": googleInteractionsAdminModels(models)})
+		return
+	}
 	models := antigravityPublishedModelsOrDefault(antigravityModelsForPersistence(requestedModels))
 	c.JSON(http.StatusOK, gin.H{"models": models})
 }
@@ -769,8 +817,9 @@ func (h *Handler) BatchUpdateAntigravityModels(c *gin.Context) {
 			return
 		}
 	}
-	models := antigravityModelsForPersistence(requestedModels)
-	publishedModels := antigravityPublishedModels(models)
+	oauthModels := antigravityModelsForPersistence(requestedModels)
+	keyModels, keyErr := googleInteractionsDeclaredModels(requestedModels)
+	var updatedKey, updatedOAuth bool
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
 	success, failed := 0, 0
@@ -780,6 +829,15 @@ func (h *Handler) BatchUpdateAntigravityModels(c *gin.Context) {
 			failed++
 			continue
 		}
+		isKey := antigravityAuthKindFromRow(row) == auth.AntigravityAuthKindAPIKey
+		models := oauthModels
+		if isKey {
+			if keyErr != nil {
+				failed++
+				continue
+			}
+			models = keyModels
+		}
 		if err := h.db.UpdateCredentials(ctx, id, map[string]interface{}{"models": models}); err != nil {
 			failed++
 			continue
@@ -787,7 +845,21 @@ func (h *Handler) BatchUpdateAntigravityModels(c *gin.Context) {
 		if h.store != nil {
 			h.store.ApplyAccountModels(id, models)
 		}
+		updatedKey = updatedKey || isKey
+		updatedOAuth = updatedOAuth || !isKey
 		success++
+	}
+	publishedModels := []string{}
+	if updatedOAuth {
+		publishedModels = antigravityPublishedModels(oauthModels)
+	}
+	if updatedKey {
+		keyIDs := googleInteractionsAdminModels(keyModels)
+		if updatedOAuth {
+			publishedModels = auth.NormalizeAccountModels(append(publishedModels, keyIDs...))
+		} else {
+			publishedModels = keyIDs
+		}
 	}
 	writeLocalizedJSON(c, http.StatusOK, gin.H{"success": success, "failed": failed, "models": publishedModels})
 }
@@ -1089,7 +1161,11 @@ func (h *Handler) updateAntigravityAPIKeyAccount(c *gin.Context, ctx context.Con
 				return
 			}
 		}
-		models := antigravityModelsForPersistence(requestedModels)
+		models, err := googleInteractionsDeclaredModels(requestedModels)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
 		updates["models"] = models
 	}
 	if req.ModelMapping != nil {

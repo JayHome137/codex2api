@@ -103,6 +103,7 @@ Antigravity 渠道的首绑 / Fresh 选号默认启用加权避险：候选账�
 
 | 变量 | 必填 | 默认值 | 说明 |
 |------|------|--------|------|
+| `ANTIGRAVITY_ENABLE_EXPERIMENTAL_INTERACTIONS` | 否 | `false` | 开启后，Google API Key 账号可参与模型发现及 Responses、Chat 和 Messages 调度。关闭时仍可手动探测。原生 Gemini 路由仅支持 OAuth。[协议与验证说明](ANTIGRAVITY.md#gemini-interactions-with-an-api-key) |
 | `ANTIGRAVITY_BALANCED_AFFINITY` | 否 | `true` | 加权避险开关。取 `0` / `false` / `off` / `none` / `no`（大小写不敏感）时关闭，回退为原有 round-robin；其它值按开启处理。进程启动时读取一次，改动需重启生效。冷却正确性修复不受该开关影响、始终生效：public / wire 冷却写入（Gemini 配额耗尽时追加 family 键）、共享 wire / family 冷却不被更短事件缩短、跨实例冷却过滤（Antigravity 候选查三键） |
 
 ### OpenCode 上游配置
@@ -204,6 +205,14 @@ API Key 启用多个 RPM/RPD/费用/Token 窗口时，Redis 会通过一次 `MGE
 ## 系统设置（数据库）
 
 系统设置存储在数据库的 `SystemSettings` 表中，可通过管理后台 `/admin/settings` 实时修改。
+
+### 全局请求头覆盖
+
+在「系统设置 → 通用设置 → 全局请求头覆盖」添加请求头名称和值并保存。例如添加 `X-Project`，值设为 `team-a`，各渠道发往模型上游的请求就会带上 `X-Project: team-a`。已有同名头时，网关忽略名称大小写，用全局值替换该头的所有原值，包括默认值、客户端透传值和账号自定义值。删除条目并保存即可恢复原有行为，账号配置本身保持不变。
+
+配置默认留空。保存后，本实例随后组装的模型请求会使用新配置，包括对话、压缩、生图和通过相同模型接口进行的测试。WebSocket 仅在握手时发送请求头。修改配置后，独立请求按新配置选择连接，依赖原连接的续接请求仍可能使用原握手。OAuth 刷新、模型目录同步、账单查询和第三方文件下载不会套用全局头。
+
+**请勿填写密钥、令牌或其他敏感值。** 这些值会以明文保存、显示在管理后台，并发送给多个上游。网关拒绝覆盖鉴权、工作区、会话、路由与传输保留头，例如 `Authorization`、`X-Api-Key`、`Cookie`、`Chatgpt-Account-Id`、`Session-Id`、`Host` 和 `Content-Length`。协议要求仍优先，例如 Responses WebSocket 会保留握手所需的 `OpenAI-Beta`，Claude OAuth 仍会校验版本并按白名单处理 `Anthropic-Beta`。
 
 ### Codex 套餐默认模型白名单
 

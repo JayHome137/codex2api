@@ -616,7 +616,9 @@ curl 'https://your-host/v1/images/jobs/42/result' \
 | `supported_reasoning_levels` | 可选档位，例如 `[{"effort":"low","description":"Low reasoning"},{"effort":"high","description":"High reasoning"}]`。客户端将选中的 `effort` 用于 Chat Completions 的 `reasoning_effort` 或 Responses 的 `reasoning.effort`。 |
 | `default_reasoning_level` | 已公布档位中的默认项。字段缺失时，客户端可保留“上游默认”，并在调用时省略 Effort。 |
 
-对 Codex 和 Grok，同一模型能路由到多个账号时，只公布各账号共同声明、且网关可按所选值转发的档位。默认值也须一致。若有可路由账号缺少档位记录、凭据已更换或没有共同档位，条目仍然可见，两个字段省略。省略表示网关无法为这个 Key 给出可选菜单；`none` 只有被明确列出时才是可选档位。Antigravity 的分档模型按该 Key 能访问的实际变体生成菜单。
+对 Codex 和 Grok，同一模型能路由到多个账号时，只公布各账号共同声明、且网关可按所选值转发的档位。默认值也须一致。若有可路由账号缺少档位记录、凭据已更换或没有共同档位，条目仍然可见，两个字段省略。省略表示网关无法为这个 Key 给出可选菜单。`none` 只有被明确列出时才是可选档位。
+
+Antigravity 按该 Key 能访问的实际变体生成菜单。对新出现的 Gemini 和 Claude 系列，单个 OAuth 账号的目录须能确认至少两个档位，网关才会按基础模型名合并展示。权限过滤后即使只剩一个档位，也仍可用基础名调用。动态分组优先选用可访问的 `high`，否则按 `low`、`medium`、`high`、`xhigh` 的顺序选择第一个可用档位。原有固定档位 ID 仍可使用。详见 [Antigravity 动态分档](ANTIGRAVITY.md#discovering-new-reasoning-tiers)。
 
 普通列表只读取已有的账号能力记录。升级前的 Codex 快照可能合并了多次观察，需等待各候选账号重新获取清单；也可使用后台已有的逐账号模型同步。之后客户端重新加载模型即可读取已确认的档位。带 `client_version` 的请求继续返回 Codex 专用的 `models[]` 清单。
 
@@ -1232,7 +1234,7 @@ API Key 导入示例：
 API Key 账号还可选配置两项客户端请求特征（默认都不启用，出站保持"按原始内容转发"）：
 
 - `custom_headers`：账号级自定义出站请求头（对象），附加到该账号的每个上游请求
-  （含 `/v1/models` 模型发现），最后套用、优先级最高，可显式指定 `User-Agent`。
+  （含 `/v1/models` 模型发现），可显式指定 `User-Agent`。模型请求中的同名头会被全局请求头配置覆盖。
   `Authorization`、`x-api-key`、`Content-Type`、`Content-Length`、`Host`、`Accept`、
   `Accept-Encoding`、`Transfer-Encoding`、`Connection` 为网关保留头，出现即返回 400。
   `PATCH /api/admin/accounts/:id/scheduler` 的 `custom_headers` 对 API Key 账号执行同样校验，
@@ -1365,6 +1367,10 @@ The response is intentionally secret-bearing and is accepted by the Antigravity 
 
 Unlike the other export endpoints, `include_proxy` defaults to **enabled** here: this channel has always emitted the account's bound `proxy_url`, and dropping it would silently break the round-trip of existing backups. Pass `include_proxy=0` to exclude it. When enabled, entries also carry `proxy_label` and `proxy_enabled`; proxy URLs frequently embed credentials, so treat the download accordingly. The importer registers those proxies into the proxy table only when its own `import_proxy` flag is set — see [proxy_pool.md](proxy_pool.md#随账号导出导入迁移代理绑定).
 
+#### POST /api/admin/accounts/antigravity/models
+
+Pass `{"auth_kind":"api_key"}` to preview the local [Gemini Interactions catalog](ANTIGRAVITY.md#gemini-interactions-with-an-api-key). An optional `models` array narrows the preview. The response lists callable gateway IDs. An API Key account detail also includes `antigravity_declared_models` when explicit declarations exist. Saving these declarations preserves fixed-tier restrictions. This preview does not call Google.
+
 #### GET /api/admin/accounts/:id/antigravity/state
 
 Returns persisted sanitized state without an upstream call:
@@ -1375,7 +1381,7 @@ Returns persisted sanitized state without an upstream call:
   "credential_generation": 3,
   "credential_kind": "api_key",
   "catalog": {
-    "models": ["gemini-2.5-flash"],
+    "models": ["gemini-3.5-flash-lite"],
     "source": "declared",
     "verified": false,
     "synchronized": true
@@ -1399,7 +1405,7 @@ OAuth accounts refresh/synchronize the read-only Google identity, project, entit
 
 #### POST /api/admin/accounts/:id/antigravity/capabilities/probe
 
-Explicitly performs one bounded non-stream generation request against the first configured/default model and persists the result under the current credential generation. This action consumes minimal generation quota and never runs during ordinary state reads or sync. API-key Interactions compatibility is `verified: true` only after a successful HTTP response with a valid JSON content type/envelope. Error responses return a sanitized observation/warning without tokens or keys.
+Explicitly performs one bounded non-stream generation request against the first configured/default model and persists the result under the current credential generation. This action consumes minimal generation quota and never runs during ordinary state reads or sync. API Key Interactions compatibility is `verified: true` only for a completed JSON response containing nonempty output text. The probe never follows continuation tokens. A truncated response can remain unverified even with a valid credential. Error responses return a sanitized observation/warning without tokens or keys.
 
 Wrong-channel accounts return `400`; missing accounts return `404`; a concurrent credential generation change returns `409`.
 
@@ -2024,7 +2030,10 @@ OpenCode 渠道的连通性测试配置位于 `PUT /api/admin/settings/channel-t
 
 #### GET /api/admin/usage/stats
 
-获取使用统计。
+获取使用统计。默认统计本地当天，指定 RFC3339 的 `start`、`end` 后，`today_*` 表示所选区间（含开始、不含结束）。区间统计支持 `channel` 和日志的账号、密钥、模型、端点、搜索、流式等维度筛选，排除内部请求与 499，忽略状态类筛选。传入 `detail=summary` 可跳过分项统计。
+
+- **Token 缓存命中率**用于仪表盘和成本分析，按 `today_cached_tokens / today_input_tokens × 100%` 计算。输入总量已经包含缓存读取，输入为零时显示 0%。短请求按实际输入量计入。
+- **请求命中率**用于请求构成，`today_cache_rate` 表示区间内 `cached_tokens > 0` 的请求占比，`total_cache_rate` 表示累计请求命中率。两者均为 0 到 100 的百分数。`feature_stats.cache_hit_requests` 是区间内命中缓存的请求数。
 
 **响应:**
 
@@ -2034,6 +2043,10 @@ OpenCode 渠道的连通性测试配置位于 `PUT /api/admin/settings/channel-t
   "total_tokens": 500000,
   "today_requests": 500,
   "today_tokens": 25000,
+  "today_input_tokens": 20000,
+  "today_cached_tokens": 18000,
+  "today_cache_rate": 60,
+  "feature_stats": { "cache_hit_requests": 300 },
   "rpm": 50,
   "tpm": 2500,
   "error_rate": 0.02
@@ -2105,28 +2118,32 @@ HTTP `/v1/*` 响应的 `X-Codex2API-Request-ID` 对应下方可检索的 `reques
 
 #### GET /api/admin/usage/chart-data
 
-获取图表聚合数据。
+获取分时趋势与模型排行。维度筛选和请求纳入范围与 `/api/admin/usage/stats` 一致。每个时间桶的 Token 缓存命中率为 `cached_tokens / input_tokens × 100%`。计算整个区间时先分别汇总缓存量与输入量，再相除。
 
 **查询参数:**
 
 - `start`: RFC3339 开始时间
 - `end`: RFC3339 结束时间
 - `bucket_minutes`: 聚合桶大小（默认 5）
+- `channel`、`account_id`、`api_key_id`、`model`、`endpoint`、`q`、`stream` 等维度筛选均可选。
 
 **响应:**
 
 ```json
 {
-  "buckets": [
+  "timeline": [
     {
-      "time": "2024-01-01T12:00:00Z",
+      "bucket": "2024-01-01T12:00:00Z",
       "requests": 50,
-      "tokens": 2500,
-      "latency_ms": 500
+      "input_tokens": 2000,
+      "cached_tokens": 1800,
+      "output_tokens": 500,
+      "avg_latency": 500
     }
   ],
-  "total_requests": 1000,
-  "total_tokens": 50000
+  "models": [
+    { "model": "gpt-5.5", "requests": 50, "tokens": 2500 }
+  ]
 }
 ```
 
@@ -2477,6 +2494,7 @@ curl -X DELETE "http://localhost:8080/api/admin/account-groups/1?force=true" \
   "continuous_retry_error_codes": [],
   "continuous_retry_max_duration_seconds": 600,
   "codex_fingerprint_default_mode": "off",
+  "upstream_header_overrides": {},
   "codex_plan_model_allowlists": {},
   "codex_model_auto_sync_mode": "off",
   "scheduler_mode": "round_robin",
@@ -2523,6 +2541,10 @@ curl -X DELETE "http://localhost:8080/api/admin/account-groups/1?force=true" \
 ```
 
 **响应:** 更新后的完整设置对象
+
+`upstream_header_overrides` 是可选的全局上游请求头对象。发送 `{"upstream_header_overrides":{"X-Project":"team-a","X-Source":"gateway"}}` 会整体替换原配置，字段值为 `{}` 时清空，省略字段时保留原配置。GET 和 PUT 均返回规范化后的名称和值。
+
+最多 64 个请求头。名称必须是有效的 HTTP 字段名，最长 128 字节，不区分大小写且不能重复。值必须是非空字符串，最长 8192 字节，禁止控制字符。名称和值两端的 ASCII 空格会被去掉。非法输入、`null` 或保留头会使整个请求返回 HTTP 400。适用范围和优先级见[全局请求头覆盖](CONFIGURATION.md#全局请求头覆盖)。
 
 `codex_plan_model_allowlists` 是可选的完整套餐规则表。例如发送 `{"codex_plan_model_allowlists":{"free":["gpt-5.4"]}}` 后，支持模型留空的 Free 账号仅承接名单内的文本模型。提交时以整张表替换，移除某个套餐或将它的列表清空即可撤销该套餐规则。`{}` 作为字段值会清空所有套餐规则，省略字段会保留现有设置。详见 [Codex 套餐默认模型白名单](CONFIGURATION.md#codex-套餐默认模型白名单)。
 
