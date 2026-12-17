@@ -4117,6 +4117,8 @@ export interface APIKeyModelRequestUsage {
 }
 
 export interface APIKeyLimits {
+  /** Allowed client IPs and CIDRs. Omit to preserve on PATCH, send [] to clear. */
+  ip_allow?: string[]
   model_allow?: string[]
   model_deny?: string[]
   plan_allow?: string[]
@@ -4258,7 +4260,7 @@ export interface PublicAPIKeyUsageKey {
   reset_count: number
   last_reset_at?: ISODateString | null
   expires_at?: ISODateString | null
-  limits: APIKeyLimits
+  limits: Omit<APIKeyLimits, 'ip_allow'>
   status: 'active' | 'expired' | 'quota_exhausted'
   created_at: ISODateString
 }
@@ -4406,6 +4408,7 @@ export interface CreateAPIKeyResponse {
   quota_used: number
   expires_at?: ISODateString | null
   allowed_group_ids?: number[]
+  limits?: APIKeyLimits
 }
 
 export interface ImagePromptTemplate {
