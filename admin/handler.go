@@ -1339,6 +1339,8 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/usage/logs", h.GetUsageLogs)
 	api.GET("/usage/logs/error-summary", h.GetUsageLogsErrorSummary)
 	api.GET("/usage/chart-data", h.GetChartData)
+	api.GET("/usage/logs/cleanup-preview", h.PreviewUsageCleanup)
+	api.POST("/usage/logs/cleanup", h.CleanupUsageLogs)
 	api.DELETE("/usage/logs", h.ClearUsageLogs)
 	api.GET("/setup-hints", h.GetSetupHints)
 	api.GET("/keys", h.ListAPIKeys)
@@ -1443,6 +1445,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.POST("/prompt-filter/intelligence/candidates/:id/publish", h.PublishPromptIntelligenceCandidate)
 	api.POST("/prompt-filter/intelligence/candidates/:id/dismiss", h.DismissPromptIntelligenceCandidate)
 	api.GET("/models", h.ListModels)
+	api.GET("/models/observations", h.ModelCatalogObservations)
 	api.POST("/models/sync", h.SyncModels)
 	api.POST("/models/refresh-all", h.RefreshAllModels)
 	api.POST("/codex-cli-version/sync", h.SyncCodexCLIVersion)
@@ -8763,6 +8766,10 @@ func (h *Handler) GetUsageLogs(c *gin.Context) {
 
 // ClearUsageLogs 清空所有使用日志
 func (h *Handler) ClearUsageLogs(c *gin.Context) {
+	if c.Request.URL.RawQuery != "" {
+		writeError(c, 400, "按条件清理请使用 /usage/logs/cleanup")
+		return
+	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
@@ -8770,11 +8777,15 @@ func (h *Handler) ClearUsageLogs(c *gin.Context) {
 		writeInternalError(c, err)
 		return
 	}
+	h.invalidateClearedUsage(ctx)
+	writeMessage(c, http.StatusOK, "日志已清空")
+}
+
+func (h *Handler) invalidateClearedUsage(ctx context.Context) {
 	h.deleteRuntimeCache(ctx, adminUsageStatsCacheNamespace, "global")
 	h.chartCacheMu.Lock()
 	h.chartCacheData = make(map[string]*chartCacheEntry)
 	h.chartCacheMu.Unlock()
-	writeMessage(c, http.StatusOK, "日志已清空")
 }
 
 // ==================== API Keys ====================
@@ -9495,6 +9506,7 @@ func (h *Handler) DeleteAPIKey(c *gin.Context) {
 // ==================== Settings ====================
 
 type settingsResponse struct {
+	database.CodexWSFallbackSettings
 	database.PersistentSettings
 	SiteName                            string `json:"site_name"`
 	SiteLogo                            string `json:"site_logo"`
@@ -9762,6 +9774,10 @@ type updateSettingsReq struct {
 	CodexWSHideUpstreamErrors           *bool                            `json:"codex_ws_hide_upstream_errors"`
 	CodexWSSilentRetryEnabled           *bool                            `json:"codex_ws_silent_retry_enabled"`
 	CodexWSSilentMaxRetries             *int                             `json:"codex_ws_silent_max_retries"`
+	WSFallbackEnabled                   *bool                            `json:"codex_ws_fallback_enabled"`
+	WSFallbackCooldown                  *int                             `json:"codex_ws_fallback_cooldown_seconds"`
+	WSFallbackRetryAfter                *bool                            `json:"codex_ws_fallback_respect_retry_after"`
+	WSFallbackSession426                *bool                            `json:"codex_ws_fallback_session_on_426"`
 	CodexWSSizeRouterEnabled            *bool                            `json:"codex_ws_size_router_enabled"`
 	CodexWSBusyAcquireMaxWaitSec        *int                             `json:"codex_ws_busy_acquire_max_wait_sec"`
 	CodexWSBusyOverflowEnabled          *bool                            `json:"codex_ws_busy_overflow_enabled"`
@@ -10568,6 +10584,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 	modelCooldownSettings := h.store.GetModelCooldownSettings()
 	continuousRetryPolicy := h.store.GetContinuousRetryPolicy()
 	c.JSON(http.StatusOK, settingsResponse{
+		CodexWSFallbackSettings:             runtimeCfg.WSFallback,
 		PersistentSettings:                  runtimeCfg.PersistentSettings,
 		antigravityOAuthSettingsView:        currentAntigravityOAuthSettingsView(),
 		SiteName:                            branding.SiteName,
@@ -11189,6 +11206,36 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	if settingsErr != nil {
 		writeError(c, http.StatusInternalServerError, "读取现有设置失败："+settingsErr.Error())
 		return
+	}
+	var wsFallbackJSON string
+	var wsFallback database.CodexWSFallbackSettings
+	if req.WSFallbackEnabled != nil || req.WSFallbackCooldown != nil || req.WSFallbackRetryAfter != nil || req.WSFallbackSession426 != nil {
+		wsFallback = database.DefaultCodexWSFallbackSettings()
+		if existingSettings != nil {
+			wsFallback = database.ParseCodexWSFallbackSettings(existingSettings.CodexWSFallbackJSON)
+		}
+		if v := req.WSFallbackEnabled; v != nil {
+			wsFallback.Enabled = *v
+		}
+		if v := req.WSFallbackCooldown; v != nil {
+			wsFallback.CooldownSeconds = *v
+		}
+		if v := req.WSFallbackRetryAfter; v != nil {
+			wsFallback.RespectRetryAfter = *v
+		}
+		if v := req.WSFallbackSession426; v != nil {
+			wsFallback.SessionOn426 = *v
+		}
+		if !wsFallback.Valid() {
+			writeError(c, http.StatusBadRequest, "WebSocket 降级冷却时间应为 1–86400 秒")
+			return
+		}
+		encoded, err := json.Marshal(wsFallback)
+		if err != nil {
+			writeError(c, http.StatusInternalServerError, "WebSocket 降级设置编码失败")
+			return
+		}
+		wsFallbackJSON = string(encoded)
 	}
 	persistentChanged := req.PersistentFirstTokenTimeoutSec != nil || req.PersistentSilenceExempt != nil || req.BackgroundResponsesEnabled != nil || req.ResponseBindingTTLHours != nil
 	persistent := database.DefaultPersistentSettings()
@@ -12358,6 +12405,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	// 持久化保存到数据库
 	systemSettings := &database.SystemSettings{
 		PersistentSettingsJSON:              persistentJSON,
+		CodexWSFallbackJSON:                 wsFallbackJSON,
 		SiteName:                            siteName,
 		SiteLogo:                            siteLogo,
 		MaxConcurrency:                      maxConcurrencyToApply,
@@ -12510,6 +12558,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 	if err != nil {
 		log.Printf("无法持久化保存设置: %v", err)
+		if wsFallbackJSON != "" {
+			writeError(c, http.StatusInternalServerError, "WebSocket 降级设置保存失败")
+			return
+		}
 		if persistentChanged {
 			writeError(c, http.StatusInternalServerError, "保存持续模式设置失败，设置未生效")
 			return
@@ -12613,10 +12665,16 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		}
 		runtimeCfg.CodexImagesMainModel = codexImagesMainModel
 		runtimeCfg.CodexImagesNativeEnabled = codexImagesNativeEnabled
+		if wsFallbackJSON != "" {
+			runtimeCfg.WSFallback = wsFallback
+		}
 		if persistentChanged {
 			runtimeCfg.PersistentSettings = persistent
 		}
 		proxy.UpdateRuntimeSettings(func(current proxy.RuntimeSettings) proxy.RuntimeSettings {
+			if wsFallbackJSON != "" {
+				current.WSFallback = wsFallback
+			}
 			if persistentChanged {
 				current.PersistentSettings = persistent
 			}
@@ -12774,6 +12832,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	activePromptFilter := h.store.GetPromptFilterConfigSnapshot()
 
 	c.JSON(http.StatusOK, settingsResponse{
+		CodexWSFallbackSettings:             runtimeCfg.WSFallback,
 		PersistentSettings:                  runtimeCfg.PersistentSettings,
 		antigravityOAuthSettingsView:        currentAntigravityOAuthSettingsView(),
 		SiteName:                            siteName,
