@@ -12,6 +12,7 @@
   - [代理配置](#代理配置)
   - [OpenAI Responses 中转账号的请求身份](#openai-responses-中转账号的请求身份)
   - [WebSocket 连接池与 1009 降级](#websocket-连接池与-1009-降级)
+  - [WebSocket 会话降级与恢复](#websocket-会话降级与恢复)
 - [API Key 模型周请求次数预算](#api-key-模型周请求次数预算)
 - [模型与价格自动更新](#模型与价格自动更新)
 - [生图按张计费](#生图按张计费)
@@ -72,6 +73,9 @@ Codex2API 采用三层配置架构：
 
 | 变量 | 必填 | 默认值 | 说明 |
 |------|------|--------|------|
+| `SSE_IDLE_TIMEOUT_SECONDS` | 否 | `180` | 上游 HTTP SSE 单次阻塞读取的最长等待秒数。设置为 0 关闭。 |
+| `IMAGE_SSE_IDLE_TIMEOUT_SECONDS` | 否 | `900` | 明确的 Codex 生图请求使用独立的 SSE 等待时间，0 关闭。 |
+| `NON_STREAM_DISCONNECT_TIMEOUT_SECONDS` | 否 | `30` | 下游非流式请求断开后，等待当前上游请求返回用量的最长秒数。0 表示随客户端断开立即取消。 |
 | `CODEX_UPSTREAM_TRANSPORT` | 否 | `http` | Codex 上游协议：`http` / `auto` / `ws`。HTTP 入站在 `auto` 下仍走 HTTP 上游 |
 | `CODEX_PROXY_URL` | 否 | - | 全局代理 URL，适用于需要为所有 Codex 上游请求统一配置代理的场景 |
 | `USE_WEBSOCKET` | 否 | `false` | 旧版开关；未设置 `CODEX_UPSTREAM_TRANSPORT` 时，`true` 等价于 `CODEX_UPSTREAM_TRANSPORT=ws` |
@@ -96,6 +100,10 @@ Codex2API 采用三层配置架构：
 > `CODEX_UPSTREAM_TRANSPORT` 只控制 HTTP 入站请求转发到 Codex 上游时使用 `http` 还是 `ws`。客户端侧 WebSocket 入口独立可用：使用 `GET ws://<host>/v1/responses` 建连，首帧发送 `response.create` JSON，服务端会通过 Codex 上游 WS 返回 Responses 事件帧。
 >
 > WS 传输下，服务端会消费上游每轮下发的 `codex.rate_limits` 帧，以及响应终态后 1–2 秒补发的连接级用量帧，实时更新账号的 5h/7d 用量快照；自动暂停阈值不再需要等待 WHAM 探针周期即可生效。这些帧随对话本身下发，不产生额外上游请求。
+
+这三项超时在进程启动时读取，有效范围为 0–3600 秒。SSE 超时从阻塞读取响应体开始计时，不计入处理数据或写入下游的时间。上游仍发送心跳字节时会重新计时。长推理沿用 Persistent 静默豁免设置。首字超时及请求总期限仍然有效。
+
+Responses、Chat Completions 和 Messages 非流式请求在补读期间继续占用当前账号并发槽位，拿到终态后按实际用量结算。流式请求仍使用 5 秒补读窗口。请求期限到达或会话被抢占时停止等待。若上游在窗口内未返回用量，网关无法保证取得完整计费数据。
 
 ### Antigravity 调度开关
 
@@ -476,8 +484,26 @@ Claude / Grok / Antigravity 等中继型账号不经 Resin，始终按第 2、3 
 - `CODEX_WS_STATELESS_ONESHOT=1` 禁止通用槽位复用；响应正常收尾后，有有效续链绑定的连接按聊天空闲上限保留，无绑定的一次性连接直接销毁。异常或未完整消费的响应继续销毁对应坏连接。
 - 连接关闭日志区分本地回收、空闲超时、到龄轮转、上游关闭帧与网络错误，并记录关闭码、续链绑定状态和剩余连接数。Redis 继续用于完整续链快照及恢复元数据，实体连接预算在单实例内协调。本地与 Redis 上下文默认保存 45 分钟，覆盖聊天连接 30 分钟空闲回收后的恢复窗口；缓存容量淘汰、账号不兼容或已过期仍可能使恢复失败。
 - 带 `previous_response_id` 的请求只取回原连接，并复验账号、模型、出口和客户端身份；忙时可取消地等待，遵守现有 busy 等待上限。等待耗尽返回 `status:503`，API Key 并发拒绝返回 `status:429`，均保留下游 WS 供下一轮使用。
+- 「超大请求直发 HTTP」默认开启。Codex 上游 WebSocket 握手若返回有效的 `x-codex-websocket-max-message-bytes` 正整数，网关会在发送前比较最终 `response.create` 消息压缩前的 UTF-8 字节数。仅当消息大于上限时，支持降级的请求才跳过 WS 上传，沿用本次账号和代理改走 HTTP。下游 WebSocket 可继续使用。
+- 该上限仅对当前连接生效，复用时沿用，重连时重新读取。握手头缺失、重复或无效时沿用原有 1009 处理。预判超限不会改变进程内的自学习阈值。关闭 `codex_ws_size_router_enabled` 或设置 `CODEX_WS_SIZE_ROUTER=off` 可同时关闭预判和自学习，实际发生 1009 时仍可降级。
 - 上游在尚未向下游输出内容时返回 close 1009，或本地读取触发等价的 read-limit 错误，网关会保留同一账号租约和已解析代理，最多降级一次 HTTP。
 - 1009 属于传输限制，不降低账号健康度，也不触发鉴权探针；一旦已向下游输出内容，就不会再发起 HTTP 降级，避免重复请求和重复计费。
+
+### WebSocket 会话降级与恢复
+
+后台的「WebSocket 异常自动降级」适用于通过 Codex 上游 WS 发送的 Responses（HTTP 和 WebSocket 入口）、Chat Completions 和 Messages。下游协议保持不变。管理员可通过 `/api/admin/settings` 调整以下字段，保存后对新请求生效。
+
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
+| `codex_ws_fallback_enabled` | `true` | 允许 WS 传输失败时切换到 HTTP/SSE |
+| `codex_ws_fallback_cooldown_seconds` | `300` | 基础冷却时间，范围 1–86400 秒 |
+| `codex_ws_fallback_respect_retry_after` | `true` | 采用更长的握手 `Retry-After` 等待时间，支持秒数和 HTTP 日期 |
+| `codex_ws_fallback_session_on_426` | `true` | 握手返回 426 时直接切换，同一会话保持 HTTP 直到会话过期。关闭后 426 沿用原有错误处理 |
+
+- 遇到网络中断、提前断流或握手 500、502、503、504 时，先按入口的重试配置处理。持续重试模式下，WS 传输重试仍受有限次数约束，未指定正数上限时最多重试 2 次。切换后 HTTP 沿用原有重试策略和总超时。
+- 重试耗尽时，尚未输出内容的请求沿用本次账号和代理改走 HTTP。已经向客户端发出内容的请求只记录冷却，当前请求不重放。鉴权、限流、策略拒绝、首字超时、本地连接池繁忙和消息体积限制均不触发会话冷却。
+- 冷却期间的 HTTP 请求不会推迟恢复时间。冷却结束后，下一次符合条件的新请求使用新的 WS 连接。若上一轮依赖原连接的 `previous_response_id`，仍须通过已有的上下文快照恢复，快照过期可能导致续链失败。
+- 冷却按调用方、会话、账号凭据版本和出口隔离。缺少明确会话标识时，原生 WS 仅在同一下游连接内共享，普通 HTTP 仅本次降级。设置保存在数据库中，冷却状态只保存在本实例内存，最多 8192 条。426 会话闲置 45 分钟后过期，缓存淘汰或实例重启也会清除记录。多实例部署可通过会话粘性路由保持同一实例处理。
 
 ### 连接池配置
 
