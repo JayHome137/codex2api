@@ -2386,6 +2386,10 @@ export interface SystemSettings {
   codex_ws_hide_upstream_errors: boolean
   codex_ws_silent_retry_enabled: boolean
   codex_ws_silent_max_retries: number
+  codex_ws_fallback_enabled: boolean
+  codex_ws_fallback_respect_retry_after: boolean
+  codex_ws_fallback_session_on_426: boolean
+  codex_ws_fallback_cooldown_seconds: number
   codex_ws_size_router_enabled: boolean
   codex_ws_busy_acquire_max_wait_sec: number
   codex_ws_busy_overflow_enabled: boolean
@@ -3843,6 +3847,7 @@ export interface UsageLog {
   upstream_sent_ms?: number
   upstream_header_ms?: number
   upstream_first_token_ms?: number
+  requested_reasoning_effort?: string
   reasoning_effort: string
   inbound_endpoint: string
   upstream_endpoint: string
