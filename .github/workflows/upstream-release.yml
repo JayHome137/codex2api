@@ -112,18 +112,25 @@ jobs:
           fi
 
           git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
-          upstream_tag=$(sed -n '1p' .upstream-release 2>/dev/null || true)
+          upstream_tag=$(sed -n '1p' .upstream-release 2>/dev/null | tr -d '[:space:]' || true)
+          audit_tag=$(sed -n '2p' .upstream-release 2>/dev/null | tr -d '[:space:]' || true)
           if [[ ! "$upstream_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "The custom branch does not declare a valid upstream release marker; no release will be promoted."
             exit 0
           fi
-          if ! git ls-remote --exit-code --refs upstream "refs/tags/${upstream_tag}" >/dev/null; then
-            echo "The declared upstream release ${upstream_tag} is not available upstream; no release will be promoted."
+          if [[ -z "$audit_tag" ]]; then
+            audit_tag="$upstream_tag"
+          elif [[ ! "$audit_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]]; then
+            echo "Invalid upstream audit tag '${audit_tag}' in .upstream-release." >&2
+            exit 1
+          fi
+          if ! git ls-remote --exit-code --refs upstream "refs/tags/${audit_tag}" >/dev/null; then
+            echo "The declared upstream release ${audit_tag} is not available upstream; no release will be promoted."
             exit 0
           fi
 
-          git fetch --no-tags upstream "refs/tags/${upstream_tag}:refs/tags/upstream-${upstream_tag}"
-          upstream_tag_sha=$(git rev-parse "refs/tags/upstream-${upstream_tag}^{commit}")
+          git fetch --no-tags upstream "refs/tags/${audit_tag}:refs/tags/upstream-${audit_tag}"
+          upstream_tag_sha=$(git rev-parse "refs/tags/upstream-${audit_tag}^{commit}")
           git fetch --no-tags origin "refs/heads/main:refs/remotes/origin/main"
           main_release_tag=$(git show "refs/remotes/origin/main:.upstream-release" 2>/dev/null | sed -n '1p' | tr -d '[:space:]' || true)
 

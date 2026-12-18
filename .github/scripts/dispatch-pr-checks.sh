@@ -327,7 +327,7 @@ publish_statuses() {
 
 self_test() {
   local self_test_failed=0 path candidate count custom_tree=0
-  local audit_ref="" marker found
+  local audit_ref="" marker audit_marker="" found
   local -a missing_paths=()
   local -A seen=()
   # main and sync/baseline-* contain upstream plus the automation files.
@@ -441,7 +441,10 @@ self_test() {
 
   if [[ -f .upstream-release ]]; then
     marker=$(sed -n '1p' .upstream-release | tr -d '[:space:]')
-    if [[ "$marker" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && git rev-parse --verify --quiet "refs/tags/upstream-${marker}^{commit}" >/dev/null; then
+    audit_marker=$(sed -n '2p' .upstream-release | tr -d '[:space:]')
+    if [[ -n "$audit_marker" && "$audit_marker" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]] && git rev-parse --verify --quiet "refs/tags/upstream-${audit_marker}^{commit}" >/dev/null; then
+      audit_ref="refs/tags/upstream-${audit_marker}^{commit}"
+    elif [[ "$marker" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && git rev-parse --verify --quiet "refs/tags/upstream-${marker}^{commit}" >/dev/null; then
       audit_ref="refs/tags/upstream-${marker}^{commit}"
     fi
   fi

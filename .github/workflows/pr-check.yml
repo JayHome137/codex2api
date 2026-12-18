@@ -203,9 +203,14 @@ jobs:
           # branches lack custom-only files; the self-test switches to
           # catalog-only mode there instead of failing the workflow.
           marker=$(sed -n '1p' .upstream-release 2>/dev/null | tr -d '[:space:]' || true)
+          audit_marker=$(sed -n '2p' .upstream-release 2>/dev/null | tr -d '[:space:]' || true)
           if [[ "$marker" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             git fetch --no-tags https://github.com/james-6-23/codex2api.git \
               "refs/tags/${marker}:refs/tags/upstream-${marker}"
+          fi
+          if [[ -n "$audit_marker" && "$audit_marker" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]]; then
+            git fetch --no-tags https://github.com/james-6-23/codex2api.git \
+              "refs/tags/${audit_marker}:refs/tags/upstream-${audit_marker}"
           fi
           bash .github/scripts/dispatch-pr-checks.sh --self-test
 
